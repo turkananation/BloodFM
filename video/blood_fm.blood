@@ -1,0 +1,103 @@
+/// Blood FM promo. A blood-red title card with a pulsing spectrum.
+/// Built for Bloodshot (anomalyco/bloodshot). Render as a short promo clip.
+namespace bloodshot.blood_fm
+
+priv const BG: ui.Color = ui.Color.srgb(9u8, 6u8, 7u8, 1.0)
+priv const RED: ui.Color = ui.Color.srgb(212u8, 28u8, 44u8, 1.0)
+priv const GLOW: ui.Color = ui.Color.srgb(255u8, 59u8, 77u8, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(138u8, 90u8, 96u8, 1.0)
+priv const TEXT: ui.Color = ui.Color.srgb(242u8, 234u8, 234u8, 1.0)
+priv const ROSE: ui.Color = ui.Color.srgb(231u8, 174u8, 181u8, 1.0)
+
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(100.0) }
+
+priv fn bar_h(t: u64, i: u32) -> f32 {
+    let phase = (i as f32) * 0.31
+    let u = bloodshot.ramp(t, clock().beat_ns(0), clock().beat_ns(8) - clock().beat_ns(0))
+    let pulse = 0.35 + 0.65 * u
+    let wave = (phase + (t as f32) / 180000000.0).sin().abs()
+    24.0 + 220.0 * pulse * (0.25 + 0.75 * wave)
+}
+
+@derive(Copy)
+pub struct Render { }
+
+pub fn (r: Render) draw(mut view: ui.View<bloodshot.PreviewMsg>, sample: bloodshot.Sample) {
+    let w = 1920.0
+    let h = 1080.0
+    let t = sample.t_ns
+
+    let _ = bloodshot.draw_panel(mut view, "bg", ui.Rect.new(0.0, 0.0, w, h), bloodshot.PanelSpec {
+        radius: 0.0,
+        fill: BG,
+    })
+
+    // Frame border
+    let _ = bloodshot.draw_panel(mut view, "frame", ui.Rect.new(96.0, 120.0, 1728.0, 840.0), bloodshot.PanelSpec {
+        radius: 6.0,
+        fill: ui.Color.srgb(18u8, 10u8, 12u8, 1.0),
+    })
+
+    // Spectrum bars
+    let mut i: u32 = 0u32
+    let base = 700.0
+    let left = 420.0
+    while i < 72u32 {
+        let bh = bar_h(t, i)
+        let x = left + (i as f32) * 15.0
+        let rect = ui.Rect.new(x, base - bh, 10.0, bh)
+        let c = if i % 7u32 == 0u32 { GLOW } else { RED }
+        let key = "bar"
+        let _ = bloodshot.draw_panel(mut view, key, rect, bloodshot.PanelSpec { radius: 2.0, fill: c })
+        i = i + 1u32
+    }
+
+    // Title + copy
+    let _ = bloodshot.draw_text(mut view, "title", ui.Rect.new(0.0, 250.0, w, 160.0), bloodshot.TextSpec {
+        text: "BLOOD FM",
+        size: 132.0,
+        color: RED,
+        align: ui.Align.Center,
+    })
+
+    let _ = bloodshot.draw_text(mut view, "sub", ui.Rect.new(0.0, 420.0, w, 60.0), bloodshot.TextSpec {
+        text: "AURORA v0.1.0  •  Linux Terminal Internet Radio",
+        size: 34.0,
+        color: ROSE,
+        align: ui.Align.Center,
+    })
+
+    let appear = clock().beat_ns(2)
+    if t >= appear {
+        let _ = bloodshot.draw_text(mut view, "tag", ui.Rect.new(0.0, 500.0, w, 60.0), bloodshot.TextSpec {
+            text: "Written in Blood. Real stations. Real audio. Real TUI.",
+            size: 30.0,
+            color: TEXT,
+            align: ui.Align.Center,
+        })
+    }
+
+    let appear2 = clock().beat_ns(4)
+    if t >= appear2 {
+        let _ = bloodshot.draw_text(mut view, "url", ui.Rect.new(0.0, 930.0, w, 40.0), bloodshot.TextSpec {
+            text: "github.com/turkananation/BloodFM",
+            size: 24.0,
+            color: DIM,
+            align: ui.Align.Center,
+        })
+    }
+}
+
+pub fn main() -> i32 {
+    provide { bloodshot.FilmHost } {
+        bloodshot.run_film(Render { }, bloodshot.FilmSpec {
+            title: "BLOOD FM — Aurora Promo",
+            width: 1920u32,
+            height: 1080u32,
+            fps_num: 30u32,
+            fps_den: 1u32,
+            frames: 240u32,
+            seed: 1u64,
+        })
+    }
+}

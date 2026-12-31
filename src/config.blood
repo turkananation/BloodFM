@@ -1,0 +1,202 @@
+namespace blood_fm.config
+
+/// Resolved XDG paths for Blood FM's persistent state and runtime socket.
+pub struct Paths {
+    pub config_dir: str,
+    pub cache_file: str,
+    pub favorites_file: str,
+    pub socket_file: str,
+    pub session_file: str,
+    pub db_file: str,
+    pub export_file: str,
+    pub ui_state_file: str,
+}
+
+/// Persisted UI/playback state for offline-first restore across launches.
+@derive(std.Json)
+pub struct UiState {
+    pub last_tab: str,
+    pub last_station_uuid: str,
+    pub last_station_url: str,
+    pub last_station_name: str,
+    pub volume: u64,
+    pub mode: str,
+}
+
+/// Walk up to the last `/`; returns "." when the path has no directory component.
+pub fn parent_dir(path: str) -> str {
+    let i = path.len()
+    let found = false
+    let at = 0u64
+    while i > 0u64 && !found {
+        i = i - 1u64
+        if path.byte(i) == '/' {
+            at = i
+            found = true
+        }
+    }
+    if !found {
+        ".".clone()
+    } else if at == 0u64 {
+        "/".clone()
+    } else {
+        path[0..at].clone()
+    }
+}
+
+pub fn config_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) => if v.len() > 0u64 { "$v".clone() } else { home_config() },
+        .None => home_config(),
+    }
+}
+
+fn home_config() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.len() > 0u64 { "$h/.config".clone() } else { "/tmp".clone() },
+        .None => "/tmp".clone(),
+    }
+}
+
+pub fn runtime_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(v) => if v.len() > 0u64 { "$v".clone() } else { "/tmp".clone() },
+        .None => "/tmp".clone(),
+    }
+}
+
+/// Resolve every path Blood FM writes. The socket lives in the runtime directory and
+/// carries the process id so two concurrent instances never share an mpv endpoint.
+pub fn resolve_paths() -> Paths needs { std.sys.Env, std.sys.Process } {
+    let base = config_root()
+    let dir = "$base/blood-fm".clone()
+    let run = runtime_dir()
+    let pid = std.sys.Process.pid()
+    Paths {
+        config_dir: dir.clone(),
+        cache_file: "$dir/stations-cache.json".clone(),
+        favorites_file: "$dir/favorites.json".clone(),
+        socket_file: "$run/blood-fm-$pid.sock".clone(),
+        session_file: "$dir/session.json".clone(),
+        db_file: "$dir/bloodfm.sqlite3".clone(),
+        export_file: "$dir/export.json".clone(),
+        ui_state_file: "$dir/ui-state.json".clone(),
+    }
+}
+
+/// Read a UTF-8 text file, or `.None` when it is missing or unreadable.
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+/// Atomically write `text` to `path`, creating parent directories as needed.
+pub fn write_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent = parent_dir(path)
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !dirs_ok { return false }
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Load the cached station list. A missing or corrupt cache is an empty list, never an error.
+pub fn load_cache(path: str) -> Vec<blood_fm.radio_browser.Station> needs { std.sys.Fs } {
+    let text = match read_text_opt(path) {
+        .Some(t) => t,
+        .None => return Vec.new<blood_fm.radio_browser.Station>(),
+    }
+    try {
+        std.json.decode<Vec<blood_fm.radio_browser.Station>>(text)?
+    } catch {
+        _ => Vec.new<blood_fm.radio_browser.Station>(),
+    }
+}
+
+/// Persist the station cache as compact JSON.
+pub fn save_cache(path: str, stations: Vec<blood_fm.radio_browser.Station>) -> bool needs { std.sys.Fs } {
+    let encoded = std.json.encode<Vec<blood_fm.radio_browser.Station>>(stations)
+    write_text_atomic(path, encoded)
+}
+
+/// Load saved favorites; corrupt or missing files yield an empty list.
+pub fn load_favorites(path: str) -> Vec<blood_fm.radio_browser.Station> needs { std.sys.Fs } {
+    let text = match read_text_opt(path) {
+        .Some(t) => t,
+        .None => return Vec.new<blood_fm.radio_browser.Station>(),
+    }
+    try {
+        std.json.decode<Vec<blood_fm.radio_browser.Station>>(text)?
+    } catch {
+        _ => Vec.new<blood_fm.radio_browser.Station>(),
+    }
+}
+
+/// Persist favorites as compact JSON.
+pub fn save_favorites(path: str, favorites: Vec<blood_fm.radio_browser.Station>) -> bool needs { std.sys.Fs } {
+    let encoded = std.json.encode<Vec<blood_fm.radio_browser.Station>>(favorites)
+    write_text_atomic(path, encoded)
+}
+
+/// Whether `path` exists (used by the smoke-test report and diagnostics).
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false,
+    }
+}
+
+/// Default UI state used when no persisted state exists yet.
+pub fn default_ui_state() -> UiState {
+    UiState {
+        last_tab: "browse".clone(),
+        last_station_uuid: "".clone(),
+        last_station_url: "".clone(),
+        last_station_name: "".clone(),
+        volume: 80u64,
+        mode: "stations".clone(),
+    }
+}
+
+/// Load persisted UI state; returns default on missing/corrupt file.
+pub fn load_ui_state(path: str) -> UiState needs { std.sys.Fs } {
+    let text = match read_text_opt(path) {
+        .Some(t) => t,
+        .None => return default_ui_state(),
+    }
+    try {
+        std.json.decode<UiState>(text)?
+    } catch {
+        _ => default_ui_state(),
+    }
+}
+
+/// Persist UI state as compact JSON atomically.
+pub fn save_ui_state(path: str, state: UiState) -> bool needs { std.sys.Fs } {
+    let encoded = std.json.encode<UiState>(state)
+    write_text_atomic(path, encoded)
+}
+
+/// Ensure the directory for `path` exists.
+pub fn ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let parent = parent_dir(path)
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        _ => false,
+    }
+}

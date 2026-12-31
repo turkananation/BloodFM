@@ -1,0 +1,212 @@
+namespace blood_fm.visualizer
+
+pub const BAND_COUNT: u64 = 48
+pub const MAX_LEVEL: u64 = 12
+
+pub struct Visualizer {
+    pub levels: Vec<u64>,
+    pub peaks: Vec<u64>,
+    pub hold: Vec<u64>,
+    pub phase: f64,
+    pub frame: u64,
+}
+
+pub fn new() -> Visualizer {
+    let levels = Vec.new<u64>()
+    let peaks = Vec.new<u64>()
+    let hold = Vec.new<u64>()
+    let i = 0u64
+    while i < BAND_COUNT {
+        levels.push(1u64)
+        peaks.push(1u64)
+        hold.push(0u64)
+        i = i + 1u64
+    }
+    Visualizer { levels: levels, peaks: peaks, hold: hold, phase: 0.0, frame: 0u64 }
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn level_from_energy(energy: f64, max_level: u64) -> u64 {
+    let e = clamp_f64(energy, 0.0, 1.0)
+    // Slight curve so quiet passages still move but peaks pop.
+    let shaped = std.f64.pow(e, 0.72)
+    let scaled = shaped * ((max_level - 1u64).to_f64()) + 1.0
+    let lv = std.f64.round(scaled).to_u64()
+    if lv < 1u64 { 1u64 } else if lv > max_level { max_level } else { lv }
+}
+
+fn hash_noise(seed: u64) -> f64 {
+    // tiny deterministic pseudo-random for sparkle (wrapping to avoid overflow traps)
+    let x = seed ^ (seed >> 33u64) ^ seed.wrapping_mul(0xff51afd7ed558ccdu64)
+    let y = (x ^ (x >> 33u64)).wrapping_mul(0xc4ceb9fe1a85ec53u64)
+    (y % 1000u64).to_f64() / 1000.0
+}
+
+pub fn tick_fallback(mut v: Visualizer, active: bool, muted: bool, volume: u64) {
+    v.frame = v.frame.wrapping_add(1u64)
+    v.phase = v.phase + 0.18
+    let gain = clamp_f64(volume.to_f64() / 100.0, 0.0, 1.0)
+    let i = 0u64
+    let n = v.levels.len()
+    while i < n {
+        let cur = if i < v.levels.len() { v.levels[i] } else { 1u64 }
+        let peak = if i < v.peaks.len() { v.peaks[i] } else { 1u64 }
+        let hold = if i < v.hold.len() { v.hold[i] } else { 0u64 }
+        if !active || muted || gain <= 0.0 {
+            // Smooth decay to idle (no jumps).
+            let next = if cur > 2u64 { cur - 2u64 } else if cur > 1u64 { cur - 1u64 } else { 1u64 }
+            if i < v.levels.len() { v.levels[i] = next }
+            let pk = if peak > next { if peak > 1u64 { peak - 1u64 } else { 1u64 } } else { next }
+            if i < v.peaks.len() { v.peaks[i] = pk }
+            if i < v.hold.len() { v.hold[i] = if hold > 0u64 { hold - 1u64 } else { 0u64 } }
+        } else {
+            let fi = i.to_f64()
+            let fcount = if n > 0u64 { n.to_f64() } else { 1.0 }
+            let bass = 1.0 - clamp_f64(fi / (fcount * 0.35), 0.0, 1.0)
+            let mid = 1.0 - clamp_f64((fi - fcount * 0.45).abs() / (fcount * 0.25), 0.0, 1.0)
+            let treble = clamp_f64((fi - fcount * 0.65) / (fcount * 0.35), 0.0, 1.0)
+            let t = v.phase
+            let w1 = std.f64.sin(t * 1.10 + fi * 0.28) * 0.18
+            let w2 = std.f64.sin(t * 2.35 - fi * 0.17) * 0.14
+            let w3 = std.f64.sin(t * 0.72 + fi * 0.55) * 0.10
+            let beat = (std.f64.sin(t * 1.8) + 1.0) * 0.08
+            let sparkle = (hash_noise(v.frame.wrapping_mul(131u64).wrapping_add(i.wrapping_mul(977u64))) - 0.5) * 0.10
+            let env = (0.18 + bass * 0.34 + mid * 0.28 + treble * 0.16 + beat + w1 + w2 + w3 + sparkle) * gain
+            let want = level_from_energy(env, MAX_LEVEL)
+
+            // Fast attack, smooth decay (prevents jitter/flicker).
+            let next = if want >= cur {
+                // Rise quickly but cap jump for smoothness.
+                if want > cur + 3u64 { cur + 3u64 } else { want }
+            } else if cur > want + 2u64 {
+                cur - 1u64
+            } else if cur > 1u64 {
+                cur - 1u64
+            } else {
+                1u64
+            }
+            if i < v.levels.len() { v.levels[i] = next }
+
+            // peak hold
+            let pk = peak
+            let hd = hold
+            if next >= pk {
+                pk = next
+                hd = 8u64
+            } else if hd > 0u64 {
+                hd = hd - 1u64
+            } else if pk > 1u64 {
+                pk = pk - 1u64
+            }
+            if i < v.peaks.len() { v.peaks[i] = pk }
+            if i < v.hold.len() { v.hold[i] = hd }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn render(v: Visualizer, width: u64) -> str {
+    if width == 0u64 { return "".clone() }
+    let out = std.text.Builder.with_capacity(width * 3u64 + 8u64)
+    let n = v.levels.len()
+    let i = 0u64
+    while i < width {
+        let band = if n == 0u64 { 0u64 } else { (i * n) / width }
+        let lv = if band < n { v.levels[band] } else { 1u64 }
+        let g = if lv <= 1u64 { "▁" } else if lv <= 2u64 { "▂" } else if lv <= 3u64 { "▃" } else if lv <= 4u64 { "▄" } else if lv <= 5u64 { "▅" } else if lv <= 6u64 { "▆" } else if lv <= 7u64 { "▇" } else { "█" }
+        out.push_str(g)
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+/// Compact single-line visualizer for mini mode (denser, no gaps).
+pub fn render_compact(v: Visualizer, width: u64) -> str {
+    if width == 0u64 { return "".clone() }
+    let out = std.text.Builder.with_capacity(width * 3u64 + 8u64)
+    let n = v.levels.len()
+    let i = 0u64
+    while i < width {
+        let band = if n == 0u64 { 0u64 } else { (i * n) / width }
+        let lv = if band < n { v.levels[band] } else { 1u64 }
+        // Slightly smoother perceived curve for compact mode.
+        let g = if lv <= 1u64 { " " } else if lv <= 2u64 { "▁" } else if lv <= 3u64 { "▂" } else if lv <= 4u64 { "▃" } else if lv <= 5u64 { "▄" } else if lv <= 7u64 { "▆" } else if lv <= 9u64 { "▇" } else { "█" }
+        out.push_str(g)
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+/// Render a 2D spectrum (rows high). Top row index 0 is the highest row.
+pub fn render_rows(v: Visualizer, width: u64, rows: u64) -> Vec<str> {
+    let out_lines = Vec.new<str>()
+    if width == 0u64 || rows == 0u64 { return out_lines }
+    let n = v.levels.len()
+    let r = 0u64
+    while r < rows {
+        let row_from_bottom = rows - 1u64 - r
+        let threshold = 1u64 + ((row_from_bottom * MAX_LEVEL) / rows)
+        let line = std.text.Builder.with_capacity(width * 3u64)
+        let i = 0u64
+        while i < width {
+            let band = if n == 0u64 { 0u64 } else { (i * n) / width }
+            let lv = if band < n && band < v.levels.len() { v.levels[band] } else { 1u64 }
+            let pk = if band < n && band < v.peaks.len() { v.peaks[band] } else { 1u64 }
+            // Small clear bars with gap every 2 columns for readability.
+            if i % 2u64 == 1u64 {
+                line.push_str(" ")
+            } else if lv >= threshold {
+                if row_from_bottom < 2u64 { line.push_str("▂") }
+                else if row_from_bottom < rows / 2u64 { line.push_str("▆") }
+                else { line.push_str("█") }
+            } else if pk == threshold {
+                line.push_str("▬")
+            } else {
+                line.push_str(" ")
+            }
+            i = i + 1u64
+        }
+        out_lines.push(line.finish())
+        r = r + 1u64
+    }
+    out_lines
+}
+
+/// Compact 2D spectrum for small panes/mini mode (no gaps, smoother look).
+pub fn render_rows_compact(v: Visualizer, width: u64, rows: u64) -> Vec<str> {
+    let out_lines = Vec.new<str>()
+    if width == 0u64 || rows == 0u64 { return out_lines }
+    let n = v.levels.len()
+    let r = 0u64
+    while r < rows {
+        let row_from_bottom = rows - 1u64 - r
+        let threshold = 1u64 + ((row_from_bottom * MAX_LEVEL) / rows)
+        let line = std.text.Builder.with_capacity(width * 3u64)
+        let i = 0u64
+        while i < width {
+            let band = if n == 0u64 { 0u64 } else { (i * n) / width }
+            let lv = if band < n && band < v.levels.len() { v.levels[band] } else { 1u64 }
+            let pk = if band < n && band < v.peaks.len() { v.peaks[band] } else { 1u64 }
+            if lv >= threshold {
+                line.push_str("█")
+            } else if pk == threshold {
+                line.push_str("▀")
+            } else {
+                line.push_str(" ")
+            }
+            i = i + 1u64
+        }
+        out_lines.push(line.finish())
+        r = r + 1u64
+    }
+    out_lines
+}
+
+pub fn peak(v: Visualizer) -> u64 {
+    let p = 1u64
+    for lv in v.levels { if lv > p { p = lv } }
+    p
+}

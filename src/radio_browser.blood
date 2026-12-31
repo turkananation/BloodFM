@@ -1,0 +1,928 @@
+namespace blood_fm.radio_browser
+
+/// Sent on every Radio Browser request so mirrors can identify the client.
+pub const USER_AGENT: str = "BloodFM/0.1 (Linux; blood-lang)"
+
+/// Last-resort mirror when both DNS SRV and the server-list endpoint fail.
+pub const FALLBACK_BASE: str = "https://de1.api.radio-browser.info"
+
+/// Server-list bootstrap endpoint used when DNS SRV yields nothing.
+pub const SERVERS_URL: str = "https://all.api.radio-browser.info/json/servers"
+
+/// DNS SRV owner queried for API mirrors.
+pub const SRV_NAME: str = "_api._tcp.radio-browser.info"
+
+/// One Radio Browser station, reduced to the fields Blood FM displays and stores.
+@derive(std.Json)
+pub struct Station {
+    pub uuid: str,
+    pub name: str,
+    pub url: str,
+    pub url_resolved: str,
+    pub homepage: str,
+    pub tags: str,
+    pub country: str,
+    pub countrycode: str,
+    pub language: str,
+    pub codec: str,
+    pub bitrate: u64,
+    pub votes: u64,
+    pub clickcount: u64,
+    pub hls: u64,
+}
+
+/// Outcome of one HTTP fetch. Errors carry a human-readable reason for the log pane.
+pub struct FetchResult {
+    pub ok: bool,
+    pub text: str,
+    pub error: str,
+    pub url: str,
+}
+
+/// Result of a station-list request, including which mirror answered.
+pub struct StationsResult {
+    pub ok: bool,
+    pub stations: Vec<Station>,
+    pub error: str,
+    pub base: str,
+}
+
+/// Result of a station search request.
+pub struct SearchResult {
+    pub ok: bool,
+    pub stations: Vec<Station>,
+    pub error: str,
+    pub base: str,
+}
+
+/// Parse `dig +short SRV` output into mirror hostnames, in response order.
+pub fn parse_srv_output(text: str) -> Vec<str> {
+    let hosts = Vec.new<str>()
+    for line in std.text.lines(text) {
+        let trimmed = std.text.trim(line)
+        if trimmed.len() == 0u64 { continue }
+        let parts = std.text.split_whitespace(trimmed)
+        if parts.len() < 4u64 { continue }
+        let raw_target = parts[3].clone()
+        let target = std.text.trim_end(raw_target)
+        let no_dot = if target.ends_with(".") { target[0..target.len() - 1u64].clone() } else { target.clone() }
+        if no_dot.len() > 0u64 && std.text.contains(no_dot, "radio-browser") {
+            push_unique(mut hosts, no_dot)
+        }
+    }
+    hosts
+}
+
+/// Parse the JSON array returned by `/json/servers` into hostnames.
+pub fn parse_servers_json(text: str) -> Vec<str> {
+    let hosts = Vec.new<str>()
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let parsed: Option<Vec<str>> = try {
+        let out = Vec.new<str>()
+        let done = false
+        while !done {
+            match root.next_elem()? {
+                .Some(el) => {
+                    let name = std.text.trim(el.str_or("name", "") ?)
+                    if name.len() > 0u64 {
+                        let cleaned = strip_scheme(name)
+                        if cleaned.len() > 0u64 { push_unique(mut out, cleaned) }
+                    }
+                },
+                .None => { done = true },
+            }
+        }
+        Option.Some(out)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(v) => v,
+        .None => hosts,
+    }
+}
+
+fn strip_scheme(name: str) -> str {
+    if name.starts_with("https://") {
+        return name[8..name.len()].clone()
+    }
+    if name.starts_with("http://") {
+        return name[7..name.len()].clone()
+    }
+    name.clone()
+}
+
+fn push_unique(mut items: Vec<str>, move item: str) {
+    let seen = false
+    for existing in items {
+        if existing == item {
+            seen = true
+        }
+    }
+    if !seen {
+        items.push(item)
+    }
+}
+
+/// Query DNS SRV records with `dig`. Returns an empty list when dig is absent or offline.
+pub fn srv_hosts() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("dig")
+    cmd.args.push("+short".clone())
+    cmd.args.push("SRV".clone())
+    cmd.args.push(SRV_NAME.clone())
+    cmd.timeout_ns = 2_000_000_000u64
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        _ => return Vec.new<str>(),
+    }
+    if out.stdout.len() == 0u64 { return Vec.new<str>() }
+    parse_srv_output(out.stdout)
+}
+
+/// One HTTP GET with the mandatory Blood FM User-Agent and a total timeout.
+pub fn get_text(url: str, timeout_ms: u64) -> FetchResult needs { http.Client } {
+    let target = std.text.trim(url)
+    if target.len() == 0u64 {
+        return FetchResult { ok: false, text: "".clone(), error: "missing URL".clone(), url: "".clone() }
+    }
+    let base = http.ClientRequest.get(target.clone())
+        .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+    let req = try {
+        base.with_header("User-Agent", USER_AGENT)?
+    } catch {
+        _ => return FetchResult { ok: false, text: "".clone(), error: "invalid request header".clone(), url: target.clone() },
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        _ => return FetchResult { ok: false, text: "".clone(), error: "network error or timeout".clone(), url: target.clone() },
+    }
+    let ok = try {
+        resp.filter_status_ok()?
+    } catch {
+        _ => return FetchResult { ok: false, text: "".clone(), error: "server returned a non-200 response".clone(), url: target.clone() },
+    }
+    let body = try {
+        ok.text()?
+    } catch {
+        _ => return FetchResult { ok: false, text: "".clone(), error: "could not read response body".clone(), url: target.clone() },
+    }
+    FetchResult { ok: true, text: body, error: "".clone(), url: target.clone() }
+}
+
+/// Build the ordered list of mirrors to try: SRV targets, then `/json/servers`, then de1.
+pub fn candidate_bases() -> Vec<str> needs { http.Client, std.sys.Process } {
+    let bases = Vec.new<str>()
+    let hosts = srv_hosts()
+    for host in hosts {
+        push_unique(mut bases, "https://$host".clone())
+    }
+    let listed = get_text(SERVERS_URL, 5_000u64)
+    if listed.ok {
+        for name in parse_servers_json(listed.text) {
+            push_unique(mut bases, "https://$name".clone())
+        }
+    }
+    push_unique(mut bases, FALLBACK_BASE.clone())
+    bases
+}
+
+/// Build a full URL from a base and path, avoiding double slashes.
+pub fn join_base_path(base: str, path: str) -> str {
+    let b = std.text.trim(base)
+    let p = std.text.trim(path)
+    if b.len() == 0u64 { return p.clone() }
+    if p.len() == 0u64 { return b.clone() }
+    let base_clean = if b.ends_with("/") { b[0..b.len() - 1u64].clone() } else { b.clone() }
+    let path_clean = if p.starts_with("/") { p.clone() } else { "/$p".clone() }
+    "$base_clean$path_clean".clone()
+}
+
+/// URL-encode a component, returning the encoded string.
+pub fn encode_component(value: str) -> str {
+    let enc = "".clone()
+    let v = if value.len() == 0u64 { "".clone() } else { value.clone() }
+    std.url.encode_component(mut enc, v)
+    enc
+}
+
+pub fn top_path(limit: u64) -> str {
+    let lim = if limit == 0u64 { 50u64 } else { limit }
+    "/json/stations/topclick/$lim?hidebroken=true".clone()
+}
+
+pub fn search_path(query: str, limit: u64) -> str {
+    let enc = encode_component(std.text.trim(query))
+    let lim = if limit == 0u64 { 50u64 } else { limit }
+    "/json/stations/search?name=$enc&hidebroken=true&order=clickcount&reverse=true&limit=$lim".clone()
+}
+
+fn append_offset(path: str, offset: u64) -> str {
+    if offset == 0u64 { return path }
+    if std.text.contains(path, "?") {
+        return "$path&offset=$offset".clone()
+    }
+    "$path?offset=$offset".clone()
+}
+
+pub fn top_path_page(limit: u64, offset: u64) -> str {
+    append_offset(top_path(limit), offset)
+}
+
+pub fn search_path_page(query: str, limit: u64, offset: u64) -> str {
+    append_offset(search_path(query, limit), offset)
+}
+
+pub fn click_path(stationuuid: str) -> str {
+    let enc = encode_component(std.text.trim(stationuuid))
+    "/json/url/$enc".clone()
+}
+
+/// Path for fetching a single station by UUID.
+pub fn by_uuid_path(stationuuid: str) -> str {
+    let enc = encode_component(std.text.trim(stationuuid))
+    "/json/stations/byuuid/$enc".clone()
+}
+
+/// Lightweight connectivity probe. Returns true when a Radio Browser mirror responds.
+pub fn probe() -> bool needs { http.Client } {
+    probe_base(FALLBACK_BASE)
+}
+
+/// Probe a specific base URL for reachability.
+pub fn probe_base(base: str) -> bool needs { http.Client } {
+    probe_base_timeout(base, 2500u64)
+}
+
+/// Probe a specific base URL with an explicit timeout.
+pub fn probe_base_timeout(base: str, timeout_ms: u64) -> bool needs { http.Client } {
+    let url = join_base_path(base, "/json/stats".clone())
+    probe_url(url, timeout_ms)
+}
+
+/// Probe an arbitrary URL with an explicit timeout. Returns true on HTTP 200.
+pub fn probe_url(url: str, timeout_ms: u64) -> bool needs { http.Client } {
+    let target = std.text.trim(url)
+    if target.len() == 0u64 { return false }
+    let ms = if timeout_ms == 0u64 { 1500u64 } else { timeout_ms }
+    let fetched = get_text(target, ms)
+    fetched.ok
+}
+
+/// Fast probe: try default Radio Browser stats endpoint first, then a fallback URL.
+/// Useful for quick connectivity checks before heavier API calls.
+pub fn probe_fast(timeout_ms: u64, fallback_url: str) -> bool needs { http.Client } {
+    let ms = if timeout_ms == 0u64 { 1500u64 } else { timeout_ms }
+    if probe_base_timeout(FALLBACK_BASE, ms) {
+        return true
+    }
+    let fb = std.text.trim(fallback_url)
+    if fb.len() == 0u64 {
+        return false
+    }
+    probe_url(fb, ms)
+}
+
+/// Fetch raw JSON text from a path, trying candidate mirrors. Cache-friendly (caller can store text).
+pub fn fetch_json_path(path: str, timeout_ms: u64) -> FetchResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    fetch_json_from_bases(bases, path, timeout_ms)
+}
+
+/// Fetch raw JSON text using provided bases. Cache-friendly / caller-controlled.
+pub fn fetch_json_from_bases(bases: Vec<str>, path: str, timeout_ms: u64) -> FetchResult needs { http.Client } {
+    let last_error = "no API mirrors available".clone()
+    let tried = 0u64
+    for base in bases {
+        let b = std.text.trim(base)
+        if b.len() == 0u64 { continue }
+        tried = tried + 1u64
+        let url = join_base_path(b, path.clone())
+        let fetched = get_text(url, timeout_ms)
+        if fetched.ok {
+            return fetched
+        }
+        last_error = fetched.error
+    }
+    FetchResult { ok: false, text: "".clone(), error: "all $tried mirrors failed: $last_error".clone(), url: "".clone() }
+}
+
+/// Fetch stations from a JSON endpoint path, trying candidate mirrors. Returns full metadata.
+pub fn fetch_path(path: str, timeout_ms: u64) -> StationsResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    fetch_stations_from(bases, path, timeout_ms)
+}
+
+/// Fetch stations from a JSON endpoint path using provided bases (cache-friendly / caller-controlled).
+pub fn fetch_path_with_bases(bases: Vec<str>, path: str, timeout_ms: u64) -> StationsResult needs { http.Client } {
+    fetch_stations_from(bases, path, timeout_ms)
+}
+
+/// Fetch top-clicked stations with configurable limit, trying each candidate mirror until one answers.
+pub fn fetch_top_limit(limit: u64) -> StationsResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    let path = top_path(limit)
+    fetch_stations_from(bases, path, 10_000u64)
+}
+
+/// Fetch top-clicked stations, trying each candidate mirror until one answers.
+pub fn fetch_top(limit: u64) -> StationsResult needs { http.Client, std.sys.Process } {
+    fetch_top_limit(limit)
+}
+
+/// Fetch top-clicked stations with paging/offset support.
+pub fn fetch_top_page(limit: u64, offset: u64) -> StationsResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    let path = top_path_page(limit, offset)
+    fetch_stations_from(bases, path, 10_000u64)
+}
+
+/// Search stations by name across candidate mirrors.
+pub fn fetch_search(query: str, limit: u64) -> SearchResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    let path = search_path(query, limit)
+    let picked = fetch_stations_from(bases, path, 12_000u64)
+    SearchResult { ok: picked.ok, stations: picked.stations, error: picked.error, base: picked.base }
+}
+
+/// Search stations by name with paging/offset support.
+pub fn fetch_search_page(query: str, limit: u64, offset: u64) -> SearchResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    let path = search_path_page(query, limit, offset)
+    let picked = fetch_stations_from(bases, path, 12_000u64)
+    SearchResult { ok: picked.ok, stations: picked.stations, error: picked.error, base: picked.base }
+}
+
+/// Fetch a station by UUID (for recent/favorite restore), trying candidate mirrors.
+pub fn fetch_by_uuid(stationuuid: str) -> StationsResult needs { http.Client, std.sys.Process } {
+    let clean = std.text.trim(stationuuid)
+    if clean.len() == 0u64 {
+        return StationsResult { ok: false, stations: Vec.new<Station>(), error: "missing station uuid".clone(), base: "".clone() }
+    }
+    let bases = candidate_bases()
+    fetch_stations_from(bases, by_uuid_path(clean), 10_000u64)
+}
+
+/// Fetch a station by UUID using provided bases.
+pub fn fetch_by_uuid_with_bases(bases: Vec<str>, stationuuid: str) -> StationsResult needs { http.Client } {
+    let clean = std.text.trim(stationuuid)
+    if clean.len() == 0u64 {
+        return StationsResult { ok: false, stations: Vec.new<Station>(), error: "missing station uuid".clone(), base: "".clone() }
+    }
+    fetch_stations_from(bases, by_uuid_path(clean), 10_000u64)
+}
+
+/// Return the first station from a stations result, if any.
+pub fn first_station(result: StationsResult) -> Option<Station> {
+    if result.stations.len() == 0u64 { return Option.None }
+    for st in result.stations {
+        return Option.Some(normalize_station(st.clone()))
+    }
+    Option.None
+}
+
+fn fetch_stations_from(bases: Vec<str>, path: str, timeout_ms: u64) -> StationsResult needs { http.Client } {
+    let last_error = "no API mirrors available".clone()
+    let tried = 0u64
+    for base in bases {
+        let b = std.text.trim(base)
+        if b.len() == 0u64 { continue }
+        tried = tried + 1u64
+        let url = join_base_path(b, path.clone())
+        let fetched = get_text(url, timeout_ms)
+        if !fetched.ok {
+            last_error = fetched.error
+            continue
+        }
+        let stations = parse_stations(fetched.text)
+        if stations.len() > 0u64 {
+            return StationsResult { ok: true, stations: stations, error: "".clone(), base: b.clone() }
+        }
+        last_error = "mirror returned no usable stations".clone()
+    }
+    StationsResult {
+        ok: false,
+        stations: Vec.new<Station>(),
+        error: "all $tried mirrors failed: $last_error".clone(),
+        base: "".clone(),
+    }
+}
+
+/// Report a tune to the API etiquette endpoint. Best-effort; failures are reported as false.
+pub fn report_click(stationuuid: str) -> bool needs { http.Client } {
+    let clean = std.text.trim(stationuuid)
+    if clean.len() == 0u64 { return false }
+    let path = click_path(clean)
+    let url = join_base_path(FALLBACK_BASE, path)
+    let fetched = get_text(url, 4_000u64)
+    fetched.ok
+}
+
+/// Parse a Radio Browser station array. Malformed entries are skipped, never fatal.
+pub fn parse_stations(body: str) -> Vec<Station> {
+    let trimmed = std.text.trim(body)
+    if trimmed.len() == 0u64 { return Vec.new<Station>() }
+    try {
+        parse_stations_inner(trimmed)?
+    } catch {
+        _ => Vec.new<Station>(),
+    }
+}
+
+fn parse_stations_inner(body: str) -> Vec<Station> fails { std.json.Bad } {
+    let out = Vec.new<Station>()
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    match root.kind()? {
+        .Array => {},
+        _ => return out,
+    }
+    let done = false
+    while !done {
+        match root.next_elem()? {
+            .Some(el) => {
+                let decoded: Option<Station> = try {
+                    Option.Some(decode_station(el)?)
+                } catch {
+                    _ => Option.None,
+                }
+                match decoded {
+                    .Some(st) => {
+                        // Skip completely empty entries but keep parse-robust behavior.
+                        if st.uuid.len() > 0u64 || st.name.len() > 0u64 || is_playable(st) {
+                            out.push(st)
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => { done = true },
+        }
+    }
+    out
+}
+
+/// Trim a JSON string field safely, returning empty on missing/malformed.
+fn read_str(el: std.json.Cursor, key: str) -> str {
+    let v = try { el.str_or(key, "")? } catch { _ => "".clone() }
+    std.text.trim(v)
+}
+
+/// Read a u64 JSON field safely, returning default on missing/malformed.
+fn read_u64(el: std.json.Cursor, key: str, default: u64) -> u64 {
+    let v = try { el.u64_or(key, default)? } catch { _ => default }
+    v
+}
+
+/// Normalize/trim station fields and apply safe defaults.
+pub fn normalize_station(st: Station) -> Station {
+    let uuid = std.text.trim(st.uuid)
+    let name = std.text.trim(st.name)
+    let url = std.text.trim(st.url)
+    let url_resolved = std.text.trim(st.url_resolved)
+    let homepage = std.text.trim(st.homepage)
+    let tags = std.text.trim(st.tags)
+    let country = std.text.trim(st.country)
+    let countrycode = std.text.trim(st.countrycode)
+    let language = std.text.trim(st.language)
+    let codec = std.text.trim(st.codec)
+    Station {
+        uuid: uuid,
+        name: name,
+        url: url,
+        url_resolved: url_resolved,
+        homepage: homepage,
+        tags: tags,
+        country: country,
+        countrycode: countrycode,
+        language: language,
+        codec: codec,
+        bitrate: st.bitrate,
+        votes: st.votes,
+        clickcount: st.clickcount,
+        hls: st.hls,
+    }
+}
+
+/// Decode one station object, filling absent fields with neutral defaults.
+pub fn decode_station(el: std.json.Cursor) -> Station fails { std.json.Bad } {
+    let st = Station {
+        uuid: read_str(el, "stationuuid"),
+        name: read_str(el, "name"),
+        url: read_str(el, "url"),
+        url_resolved: read_str(el, "url_resolved"),
+        homepage: read_str(el, "homepage"),
+        tags: read_str(el, "tags"),
+        country: read_str(el, "country"),
+        countrycode: read_str(el, "countrycode"),
+        language: read_str(el, "language"),
+        codec: read_str(el, "codec"),
+        bitrate: read_u64(el, "bitrate", 0u64),
+        votes: read_u64(el, "votes", 0u64),
+        clickcount: read_u64(el, "clickcount", 0u64),
+        hls: read_u64(el, "hls", 0u64),
+    }
+    normalize_station(st)
+}
+
+/// The URL actually handed to the audio backend.
+pub fn stream_url(st: Station) -> str {
+    let resolved = std.text.trim(st.url_resolved)
+    if resolved.len() > 0u64 { return resolved }
+    std.text.trim(st.url)
+}
+
+/// Whether a station has an HTTP(S) stream URL worth handing to mpv.
+pub fn is_playable(st: Station) -> bool {
+    let url = stream_url(st)
+    is_http_url(url)
+}
+
+/// Whether a URL is an HTTP(S) URL.
+pub fn is_http_url(url: str) -> bool {
+    let u = std.text.trim(url)
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
+/// Basic sanity check for a stream URL: http(s) scheme, non-empty host, no spaces.
+pub fn is_url_sane(url: str) -> bool {
+    let u = std.text.trim(url)
+    if !is_http_url(u) { return false }
+    if std.text.contains(u, " ") { return false }
+    let h = host_of(u)
+    if h.len() == 0u64 { return false }
+    if h == "unknown" { return false }
+    // Host should look like a domain/IP (has dot/colon) or localhost.
+    if h == "localhost" { return true }
+    std.text.contains(h, ".") || std.text.contains(h, ":")
+}
+
+/// Station stream URL scheme/host sanity check.
+pub fn station_url_sanity(st: Station) -> bool {
+    is_url_sane(stream_url(normalize_station(st)))
+}
+
+/// Basic health check: station has an identity and a playable stream URL.
+pub fn is_station_healthy(st: Station) -> bool {
+    let s = normalize_station(st)
+    let has_id = s.uuid.len() > 0u64 || s.name.len() > 0u64
+    has_id && is_playable(s) && station_url_sanity(s)
+}
+
+/// Richer health check for selecting playable candidates.
+/// Requires identity, sane playable URL, and prefers resolved URL presence.
+pub fn station_health_check(st: Station) -> bool {
+    let s = normalize_station(st)
+    if !is_station_healthy(s) { return false }
+    // Resolved URL is preferred but not mandatory; sanity already checked.
+    true
+}
+
+/// Score a station for ranking/selection. Higher is better.
+/// Factors: click popularity, votes, bitrate, resolved URL, metadata completeness.
+pub fn station_score(st: Station) -> u64 {
+    let s = normalize_station(st)
+    let score = 0u64
+    // Popularity signals (bounded contribution)
+    score = score + s.clickcount
+    score = score + (s.votes * 2u64)
+    // Quality/metadata signals
+    if s.bitrate > 0u64 {
+        let br = if s.bitrate > 320u64 { 320u64 } else { s.bitrate }
+        score = score + (br / 32u64)
+    }
+    if std.text.trim(s.url_resolved).len() > 0u64 { score = score + 5u64 }
+    if s.codec.len() > 0u64 { score = score + 2u64 }
+    if s.countrycode.len() > 0u64 || s.country.len() > 0u64 { score = score + 1u64 }
+    if s.tags.len() > 0u64 { score = score + 1u64 }
+    if s.hls == 1u64 { score = score + 1u64 }
+    // Penalize obviously unhealthy stations
+    if !station_url_sanity(s) { return 0u64 }
+    score
+}
+
+/// Whether station has minimum fields needed for restore/display.
+pub fn has_station_identity(st: Station) -> bool {
+    std.text.trim(st.uuid).len() > 0u64
+}
+
+/// Human-facing station name with a fallback when the API left it blank.
+pub fn display_name(st: Station) -> str {
+    let name = std.text.trim(st.name)
+    if name.len() > 0u64 { name } else { "Unnamed station".clone() }
+}
+
+/// Host portion of a URL without scheme, path, query, or fragment. Keeps an explicit port.
+pub fn host_of(raw: str) -> str {
+    let parsed: Option<str> = try {
+        let u = std.url.parse(raw)?
+        Option.Some(u.host.clone())
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(h) => if h.len() > 0u64 { h } else { manual_host(raw) },
+        .None => manual_host(raw),
+    }
+}
+
+fn manual_host(raw: str) -> str {
+    let start = 0u64
+    if raw.starts_with("https://") {
+        start = 8u64
+    } else if raw.starts_with("http://") {
+        start = 7u64
+    }
+    let end = raw.len()
+    let i = start
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            end = i
+            break
+        }
+        i = i + 1u64
+    }
+    if end <= start {
+        return "unknown".clone()
+    }
+    raw[start..end].clone()
+}
+
+/// Host for the station's resolved stream.
+pub fn station_host(st: Station) -> str {
+    host_of(stream_url(st))
+}
+
+pub fn contains_ci(haystack: str, needle_lower: str) -> bool {
+    if needle_lower.len() == 0u64 { return true }
+    let lowered = std.text.lower(haystack)
+    std.text.contains(lowered, needle_lower)
+}
+
+/// Local case-insensitive filter across name, tags, country, language, and codec.
+pub fn filter_stations(stations: Vec<Station>, query: str) -> Vec<Station> {
+    let q = std.text.lower(std.text.trim(query))
+    let out = Vec.new<Station>()
+    if q.len() == 0u64 {
+        for st in stations { out.push(st.clone()) }
+        return out
+    }
+    for st in stations {
+        if contains_ci(st.name, q)
+            || contains_ci(st.tags, q)
+            || contains_ci(st.country, q)
+            || contains_ci(st.language, q)
+            || contains_ci(st.codec, q)
+            || contains_ci(st.uuid, q) {
+            out.push(st.clone())
+        }
+    }
+    out
+}
+
+/// Dedupe stations by UUID (preferred) or normalized stream URL. Keeps first occurrence.
+pub fn dedupe_stations(stations: Vec<Station>) -> Vec<Station> {
+    let out = Vec.new<Station>()
+    for st in stations {
+        let s = normalize_station(st.clone())
+        let cuuid = std.text.trim(s.uuid)
+        let curl = std.text.lower(std.text.trim(stream_url(s.clone())))
+        let seen = false
+        let i = 0u64
+        while i < out.len() {
+            let existing = out[i].clone()
+            let euuid = std.text.trim(existing.uuid)
+            if cuuid.len() > 0u64 && euuid.len() > 0u64 && cuuid == euuid {
+                seen = true
+            }
+            if !seen && curl.len() > 0u64 {
+                let eurl = std.text.lower(std.text.trim(stream_url(existing)))
+                if eurl.len() > 0u64 && eurl == curl {
+                    seen = true
+                }
+            }
+            i = i + 1u64
+        }
+        if !seen {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// Two-letter badge for a station's origin, preferring the country code.
+pub fn origin_badge(st: Station) -> str {
+    if st.countrycode.len() > 0u64 {
+        return std.text.upper(st.countrycode)
+    }
+    if st.country.len() > 0u64 {
+        return std.text.upper(st.country)
+    }
+    let tags = std.text.split(st.tags, ",")
+    if tags.len() > 0u64 {
+        let first = std.text.trim(tags[0])
+        if first.len() > 0u64 { return std.text.upper(first) }
+    }
+    "WEB".clone()
+}
+
+/// Display codec label, uppercased and defaulted to UNKNOWN.
+pub fn codec_label(st: Station) -> str {
+    let c = std.text.trim(st.codec)
+    if c.len() == 0u64 { "UNKNOWN".clone() } else { std.text.upper(c) }
+}
+
+/// Find a station by uuid in a list.
+pub fn find_by_uuid(stations: Vec<Station>, uuid: str) -> Option<Station> {
+    let needle = std.text.trim(uuid)
+    if needle.len() == 0u64 { return Option.None }
+    for st in stations {
+        if std.text.trim(st.uuid) == needle {
+            return Option.Some(normalize_station(st.clone()))
+        }
+    }
+    Option.None
+}
+
+/// Insert or replace a favorite by uuid, preserving order.
+pub fn add_favorite(move favorites: Vec<Station>, st: Station) -> Vec<Station> {
+    let out = Vec.new<Station>()
+    let replaced = false
+    let station = normalize_station(st)
+    let key = station.uuid.clone()
+    for existing in favorites {
+        let ex = normalize_station(existing)
+        if key.len() > 0u64 && ex.uuid == key {
+            out.push(station.clone())
+            replaced = true
+        } else {
+            out.push(ex)
+        }
+    }
+    if !replaced && (station.uuid.len() > 0u64 || station.name.len() > 0u64) {
+        out.push(station)
+    }
+    out
+}
+
+/// Remove a favorite by uuid.
+pub fn remove_favorite(move favorites: Vec<Station>, uuid: str) -> Vec<Station> {
+    let out = Vec.new<Station>()
+    let needle = std.text.trim(uuid)
+    for existing in favorites {
+        let ex = normalize_station(existing)
+        if needle.len() == 0u64 || ex.uuid != needle {
+            out.push(ex)
+        }
+    }
+    out
+}
+
+/// Whether a station uuid is in the favorites list.
+pub fn is_favorite(favorites: Vec<Station>, uuid: str) -> bool {
+    let needle = std.text.trim(uuid)
+    if needle.len() == 0u64 { return false }
+    for existing in favorites {
+        if std.text.trim(existing.uuid) == needle { return true }
+    }
+    false
+}
+
+pub fn by_country_path(country: str, limit: u64) -> str {
+    let enc = encode_component(std.text.trim(country))
+    let lim = if limit == 0u64 { 50u64 } else { limit }
+    "/json/stations/bycountry/$enc?hidebroken=true&order=clickcount&reverse=true&limit=$lim".clone()
+}
+
+pub fn by_language_path(language: str, limit: u64) -> str {
+    let enc = encode_component(std.text.trim(language))
+    let lim = if limit == 0u64 { 50u64 } else { limit }
+    "/json/stations/bylanguage/$enc?hidebroken=true&order=clickcount&reverse=true&limit=$lim".clone()
+}
+
+pub fn countries_path() -> str { "/json/countries?order=stationcount&reverse=true&hidebroken=true".clone() }
+pub fn languages_path() -> str { "/json/languages?order=stationcount&reverse=true&hidebroken=true".clone() }
+pub fn tags_path() -> str { "/json/tags?order=stationcount&reverse=true&hidebroken=true&limit=200".clone() }
+pub fn by_tag_path(tag: str, limit: u64) -> str {
+    let enc = encode_component(std.text.trim(tag))
+    let lim = if limit == 0u64 { 50u64 } else { limit }
+    "/json/stations/bytag/$enc?hidebroken=true&order=clickcount&reverse=true&limit=$lim".clone()
+}
+
+pub fn by_country_path_page(country: str, limit: u64, offset: u64) -> str {
+    append_offset(by_country_path(country, limit), offset)
+}
+
+pub fn by_language_path_page(language: str, limit: u64, offset: u64) -> str {
+    append_offset(by_language_path(language, limit), offset)
+}
+
+pub fn by_tag_path_page(tag: str, limit: u64, offset: u64) -> str {
+    append_offset(by_tag_path(tag, limit), offset)
+}
+pub fn fetch_tags() -> Vec<NameCount> needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    for base in bases {
+        let url = "$base${tags_path()}".clone()
+        let fetched = get_text(url, 10_000u64)
+        if fetched.ok {
+            let items = parse_name_counts(fetched.text)
+            if items.len() > 0u64 { return items }
+        }
+    }
+    Vec.new<NameCount>()
+}
+pub fn fetch_by_tag(tag: str, limit: u64) -> StationsResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    fetch_stations_from(bases, by_tag_path(tag, limit), 12_000u64)
+}
+
+/// Fetch stations by tag with paging/offset support.
+pub fn fetch_by_tag_page(tag: str, limit: u64, offset: u64) -> StationsResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    fetch_stations_from(bases, by_tag_path_page(tag, limit, offset), 12_000u64)
+}
+
+pub struct NameCount {
+    pub name: str,
+    pub count: u64,
+}
+
+pub fn parse_name_counts(body: str) -> Vec<NameCount> {
+    let out = Vec.new<NameCount>()
+    let trimmed = std.text.trim(body)
+    if trimmed.len() == 0u64 { return out }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let parsed: Option<bool> = try {
+        if root.kind()? != .Array { return out }
+        let done = false
+        while !done {
+            match root.next_elem()? {
+                .Some(el) => {
+                    let name_raw = try { el.str_or("name", "")? } catch { _ => "".clone() }
+                    let name = std.text.trim(name_raw)
+                    let count = try { el.u64_or("stationcount", 0u64)? } catch { _ => 0u64 }
+                    if name.len() > 0u64 {
+                        out.push(NameCount { name: name, count: count })
+                    }
+                },
+                .None => { done = true },
+            }
+        }
+        Option.Some(true)
+    } catch { _ => Option.None }
+    let _ = parsed
+    out
+}
+
+pub fn fetch_by_country(country: str, limit: u64) -> StationsResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    fetch_stations_from(bases, by_country_path(country, limit), 12_000u64)
+}
+
+/// Fetch stations by country with paging/offset support.
+pub fn fetch_by_country_page(country: str, limit: u64, offset: u64) -> StationsResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    fetch_stations_from(bases, by_country_path_page(country, limit, offset), 12_000u64)
+}
+
+pub fn fetch_by_language(language: str, limit: u64) -> StationsResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    fetch_stations_from(bases, by_language_path(language, limit), 12_000u64)
+}
+
+/// Fetch stations by language with paging/offset support.
+pub fn fetch_by_language_page(language: str, limit: u64, offset: u64) -> StationsResult needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    fetch_stations_from(bases, by_language_path_page(language, limit, offset), 12_000u64)
+}
+
+pub fn fetch_countries() -> Vec<NameCount> needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    for base in bases {
+        let url = "$base${countries_path()}".clone()
+        let fetched = get_text(url, 10_000u64)
+        if fetched.ok {
+            let items = parse_name_counts(fetched.text)
+            if items.len() > 0u64 { return items }
+        }
+    }
+    Vec.new<NameCount>()
+}
+
+pub fn fetch_languages() -> Vec<NameCount> needs { http.Client, std.sys.Process } {
+    let bases = candidate_bases()
+    for base in bases {
+        let url = "$base${languages_path()}".clone()
+        let fetched = get_text(url, 10_000u64)
+        if fetched.ok {
+            let items = parse_name_counts(fetched.text)
+            if items.len() > 0u64 { return items }
+        }
+    }
+    Vec.new<NameCount>()
+}

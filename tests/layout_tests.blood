@@ -1,0 +1,19 @@
+namespace blood_fm.tests.layout_test
+
+test "layout clamps tiny terminal and computes panes" {
+    let lay = blood_fm.tui.layout.compute(40u32, 10u32)
+    assert lay.too_small == true
+    assert lay.cols == 60u32
+    assert lay.rows == 18u32
+    assert lay.left_w + lay.right_w == lay.cols
+    assert lay.list_rows > 0u32
+}
+
+test "scroll_for keeps selection visible" {
+    let s0 = blood_fm.tui.layout.scroll_for(0u64, 0u64, 5u64, 20u64)
+    assert s0 == 0u64
+    let s1 = blood_fm.tui.layout.scroll_for(10u64, 0u64, 5u64, 20u64)
+    assert s1 == 6u64
+    let s2 = blood_fm.tui.layout.scroll_for(2u64, 6u64, 5u64, 20u64)
+    assert s2 == 2u64
+}

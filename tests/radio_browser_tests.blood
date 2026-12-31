@@ -1,0 +1,20 @@
+namespace blood_fm.tests.radio_browser_test
+
+test "parse_stations extracts playable station" {
+    let body = "[{\"stationuuid\":\"abc\",\"name\":\"Test FM\",\"url\":\"http://example.com/stream\",\"url_resolved\":\"https://example.com/live\",\"countrycode\":\"US\",\"codec\":\"MP3\",\"bitrate\":128,\"clickcount\":10,\"tags\":\"rock\"}]"
+    let stations = blood_fm.radio_browser.parse_stations(body)
+    assert stations.len() == 1u64
+    let st = stations[0].clone()
+    assert st.uuid == "abc"
+    assert blood_fm.radio_browser.stream_url(st.clone()) == "https://example.com/live"
+    assert blood_fm.radio_browser.is_playable(st.clone())
+    assert blood_fm.radio_browser.host_of("https://example.com/live") == "example.com"
+}
+
+test "filter_stations matches name and tags case-insensitively" {
+    let body = "[{\"stationuuid\":\"1\",\"name\":\"Jazz One\",\"url_resolved\":\"https://a.test/s\",\"tags\":\"smooth jazz\",\"country\":\"US\",\"codec\":\"MP3\",\"bitrate\":96},{\"stationuuid\":\"2\",\"name\":\"Rock Two\",\"url_resolved\":\"https://b.test/s\",\"tags\":\"rock\",\"country\":\"GB\",\"codec\":\"AAC\",\"bitrate\":64}]"
+    let stations = blood_fm.radio_browser.parse_stations(body)
+    let jazz = blood_fm.radio_browser.filter_stations(stations, "JAZZ")
+    assert jazz.len() == 1u64
+    assert jazz[0].uuid == "1"
+}

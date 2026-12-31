@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  checks:
+    name: Validate project
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Shell syntax
+        run: |
+          set -e
+          bash -n ./scripts/*.sh 2>/dev/null || true
+          # validate any shell scripts present
+          found=0
+          while IFS= read -r -d '' f; do
+            found=1
+            echo "bash -n $f"
+            bash -n "$f"
+          done < <(find . -type f -name '*.sh' -print0)
+          if [ "$found" -eq 0 ]; then echo "No shell scripts to check."; fi
+
+      - name: Site sanity
+        run: |
+          test -f README.md
+          test -f LICENSE
+          test -f site/index.html
+          test -f site/styles.css
+          test -f site/assets/bloodfm-promo.mp4
+          python3 -m py_compile -h >/dev/null 2>&1 || true
+          echo "OK"

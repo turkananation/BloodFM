@@ -1,0 +1,1057 @@
+namespace blood_fm.db
+
+/// SQLite-backed local store (uses sqlite3 CLI). This keeps favorites/history/settings in a
+/// real database file under the Blood FM config directory.
+pub fn db_path(config_dir: str) -> str {
+    "$config_dir/bloodfm.sqlite3".clone()
+}
+
+fn sql_quote(s: str) -> str {
+    // Escape single quotes for SQL string literals while preserving UTF-8 boundaries.
+    let out = std.text.Builder.with_capacity(s.len() + 8u64)
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 39u8 {
+            out.push_byte(39u8)
+            out.push_byte(39u8)
+            i = i + 1u64
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i = i + 1u64
+        } else {
+            let next = std.text.next_grapheme(s, i)
+            if next > i {
+                out.push_str_range(s, i, next - i)
+                i = next
+            } else {
+                i = i + 1u64
+            }
+        }
+    }
+    out.finish()
+}
+
+fn parse_u64_dec(s: str, default_val: u64) -> u64 {
+    let t = std.text.trim(s)
+    if t.len() == 0u64 { return default_val }
+    let i = 0u64
+    let acc = 0u64
+    let any = false
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            any = true
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+            i = i + 1u64
+        } else {
+            return if any { acc } else { default_val }
+        }
+    }
+    if any { acc } else { default_val }
+}
+
+fn parse_bool_str(s: str, default_val: bool) -> bool {
+    let t = std.text.lower(std.text.trim(s))
+    if t == "1" || t == "true" || t == "yes" || t == "on" {
+        true
+    } else if t == "0" || t == "false" || t == "no" || t == "off" {
+        false
+    } else {
+        default_val
+    }
+}
+
+fn bool_to_str(v: bool) -> str {
+    if v { "1".clone() } else { "0".clone() }
+}
+
+fn run_sql(db: str, sql: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("sqlite3")
+    cmd.args.push(db.clone())
+    cmd.args.push(sql.clone())
+    cmd.timeout_ns = 3_000_000_000u64
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    match out {
+        .Some(o) => match o.status { std.sys.Exit.Code { code } => code == 0u8, _ => false },
+        .None => false,
+    }
+}
+
+fn query_json(db: str, sql: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sqlite3")
+    cmd.args.push("-json".clone())
+    cmd.args.push(db.clone())
+    cmd.args.push(sql.clone())
+    cmd.timeout_ns = 4_000_000_000u64
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    match out {
+        .Some(o) => {
+            let ok = match o.status { std.sys.Exit.Code { code } => code == 0u8, _ => false }
+            if ok { o.stdout } else { "[]".clone() }
+        },
+        .None => "[]".clone(),
+    }
+}
+
+fn query_first_str(db: str, sql: str, field: str) -> str needs { std.sys.Process } {
+    let json = query_json(db, sql)
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out: str = try {
+        match root.next_elem()? {
+            .Some(el) => el.str_or(field, "")?,
+            .None => "".clone(),
+        }
+    } catch { _ => "".clone() }
+    out
+}
+
+fn query_first_u64(db: str, sql: str, field: str, default_val: u64) -> u64 needs { std.sys.Process } {
+    let json = query_json(db, sql)
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out: u64 = try {
+        match root.next_elem()? {
+            .Some(el) => el.u64_or(field, default_val)?,
+            .None => default_val,
+        }
+    } catch { _ => default_val }
+    out
+}
+
+/// A queued offline action to be replayed when connectivity is available.
+pub struct PendingAction {
+    pub id: u64,
+    pub kind: str,
+    pub payload_json: str,
+    pub created_at: u64,
+}
+
+/// A now-playing history entry for a station.
+@derive(std.Json)
+pub struct PlayHistoryEntry {
+    pub station_uuid: str,
+    pub title: str,
+    pub artist: str,
+    pub heard_at: u64,
+}
+
+/// Station health/failure tracking for retry/backoff decisions.
+@derive(std.Json)
+pub struct StationHealth {
+    pub station_uuid: str,
+    pub fail_count: u64,
+    pub last_fail_ms: u64,
+    pub last_ok_ms: u64,
+}
+
+/// Export bundle containing favorites and settings (v1, kept for backward compat).
+@derive(std.Json)
+pub struct ExportBundle {
+    pub schema_version: u64,
+    pub exported_at: u64,
+    pub favorites: Vec<blood_fm.radio_browser.Station>,
+    pub settings: Vec<SettingEntry>,
+}
+
+/// Full export bundle v2 (favorites + settings + recent + play_history).
+@derive(std.Json)
+pub struct ExportBundleV2 {
+    pub schema_version: u64,
+    pub exported_at: u64,
+    pub favorites: Vec<blood_fm.radio_browser.Station>,
+    pub settings: Vec<SettingEntry>,
+    pub recent: Vec<blood_fm.radio_browser.Station>,
+    pub play_history: Vec<PlayHistoryEntry>,
+}
+
+@derive(std.Json)
+pub struct SettingEntry {
+    pub key: str,
+    pub value: str,
+}
+
+fn ensure_schema_version_table(db: str) -> bool needs { std.sys.Process } {
+    let a = run_sql(db.clone(), "CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);".clone())
+    let b = run_sql(db, "INSERT OR IGNORE INTO schema_version(id, version) VALUES(1, 0);".clone())
+    a && b
+}
+
+pub fn get_schema_version(db: str) -> u64 needs { std.sys.Process } {
+    let _ = ensure_schema_version_table(db.clone())
+    query_first_u64(db, "SELECT version FROM schema_version WHERE id=1 LIMIT 1;".clone(), "version".clone(), 0u64)
+}
+
+pub fn set_schema_version(db: str, version: u64) -> bool needs { std.sys.Process } {
+    let _ = ensure_schema_version_table(db.clone())
+    run_sql(db, "INSERT INTO schema_version(id,version) VALUES(1,$version) ON CONFLICT(id) DO UPDATE SET version=excluded.version;".clone())
+}
+
+fn apply_migrations(db: str) -> bool needs { std.sys.Process } {
+    let _ = ensure_schema_version_table(db.clone())
+
+    let v0 = get_schema_version(db.clone())
+    if v0 < 1u64 {
+        // Base schema (idempotent)
+        let _ = run_sql(db.clone(), "PRAGMA journal_mode=WAL;".clone())
+        let _ = run_sql(db.clone(), "PRAGMA synchronous=NORMAL;".clone())
+        let _ = run_sql(db.clone(), "CREATE TABLE IF NOT EXISTS favorites (uuid TEXT PRIMARY KEY, name TEXT, url TEXT, url_resolved TEXT, homepage TEXT, tags TEXT, country TEXT, countrycode TEXT, language TEXT, codec TEXT, bitrate INTEGER, votes INTEGER, clickcount INTEGER, hls INTEGER, added_at INTEGER);".clone())
+        let _ = run_sql(db.clone(), "CREATE TABLE IF NOT EXISTS recent (id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT, name TEXT, url TEXT, url_resolved TEXT, homepage TEXT, tags TEXT, country TEXT, countrycode TEXT, language TEXT, codec TEXT, bitrate INTEGER, votes INTEGER, clickcount INTEGER, hls INTEGER, played_at INTEGER);".clone())
+        let _ = run_sql(db.clone(), "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);".clone())
+        let _ = run_sql(db.clone(), "CREATE TABLE IF NOT EXISTS station_cache (cache_key TEXT PRIMARY KEY, payload TEXT, updated_at INTEGER);".clone())
+        let _ = run_sql(db.clone(), "CREATE TABLE IF NOT EXISTS stations (uuid TEXT PRIMARY KEY, name TEXT, url TEXT, url_resolved TEXT, homepage TEXT, tags TEXT, country TEXT, countrycode TEXT, language TEXT, codec TEXT, bitrate INTEGER, votes INTEGER, clickcount INTEGER, hls INTEGER, updated_at INTEGER);".clone())
+        let _ = run_sql(db.clone(), "CREATE INDEX IF NOT EXISTS idx_stations_country ON stations(country);".clone())
+        let _ = run_sql(db.clone(), "CREATE INDEX IF NOT EXISTS idx_stations_language ON stations(language);".clone())
+        let _ = run_sql(db.clone(), "CREATE INDEX IF NOT EXISTS idx_stations_clicks ON stations(clickcount DESC);".clone())
+        // legacy recent columns (ignore errors if they already exist)
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN url TEXT;".clone())
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN homepage TEXT;".clone())
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN tags TEXT;".clone())
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN country TEXT;".clone())
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN countrycode TEXT;".clone())
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN language TEXT;".clone())
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN codec TEXT;".clone())
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN bitrate INTEGER;".clone())
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN votes INTEGER;".clone())
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN clickcount INTEGER;".clone())
+        let _ = run_sql(db.clone(), "ALTER TABLE recent ADD COLUMN hls INTEGER;".clone())
+        let _ = set_schema_version(db.clone(), 1u64)
+    }
+
+    let v1 = get_schema_version(db.clone())
+    if v1 < 2u64 {
+        // Offline queue + play history + cache metadata index
+        let _ = run_sql(db.clone(), "CREATE TABLE IF NOT EXISTS pending_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL);".clone())
+        let _ = run_sql(db.clone(), "CREATE INDEX IF NOT EXISTS idx_pending_actions_created ON pending_actions(created_at ASC);".clone())
+        let _ = run_sql(db.clone(), "CREATE TABLE IF NOT EXISTS play_history (id INTEGER PRIMARY KEY AUTOINCREMENT, station_uuid TEXT NOT NULL, title TEXT, artist TEXT, heard_at INTEGER NOT NULL);".clone())
+        let _ = run_sql(db.clone(), "CREATE INDEX IF NOT EXISTS idx_play_history_station ON play_history(station_uuid, heard_at DESC);".clone())
+        let _ = run_sql(db.clone(), "CREATE INDEX IF NOT EXISTS idx_play_history_heard ON play_history(heard_at DESC);".clone())
+        let _ = run_sql(db.clone(), "CREATE INDEX IF NOT EXISTS idx_station_cache_updated ON station_cache(updated_at DESC);".clone())
+        let _ = set_schema_version(db.clone(), 2u64)
+    }
+
+    let v2 = get_schema_version(db.clone())
+    if v2 < 3u64 {
+        // Station health/failure tracking for smarter retries and offline UX.
+        let _ = run_sql(db.clone(), "CREATE TABLE IF NOT EXISTS station_health (station_uuid TEXT PRIMARY KEY, fail_count INTEGER NOT NULL DEFAULT 0, last_fail_ms INTEGER NOT NULL DEFAULT 0, last_ok_ms INTEGER NOT NULL DEFAULT 0);".clone())
+        let _ = run_sql(db.clone(), "CREATE INDEX IF NOT EXISTS idx_station_health_fail ON station_health(last_fail_ms DESC);".clone())
+        let _ = set_schema_version(db.clone(), 3u64)
+    }
+
+    // Future migrations go here (v < 4, etc.). Keep idempotent.
+    true
+}
+
+pub fn init(db: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let parent = blood_fm.config.parent_dir(db.clone())
+    let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { _ => false }
+    // Always apply PRAGMAs (safe/idempotent per-connection) then run schema migrations.
+    let _ = run_sql(db.clone(), "PRAGMA journal_mode=WAL;".clone())
+    let _ = run_sql(db.clone(), "PRAGMA synchronous=NORMAL;".clone())
+    apply_migrations(db)
+}
+
+// ---------- Cache (keyed JSON/text payloads) ----------
+
+pub fn cache_stations(db: str, key: str, payload: str, now_ms: u64) -> bool needs { std.sys.Process } {
+    let k = sql_quote(key)
+    let v = sql_quote(payload)
+    run_sql(db, "INSERT INTO station_cache(cache_key,payload,updated_at) VALUES('$k','$v',$now_ms) ON CONFLICT(cache_key) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at;".clone())
+}
+
+pub fn load_cached_stations(db: str, key: str) -> str needs { std.sys.Process } {
+    let k = sql_quote(key)
+    let json = query_json(db, "SELECT payload FROM station_cache WHERE cache_key='$k' LIMIT 1;".clone())
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out: str = try {
+        match root.next_elem()? {
+            .Some(el) => el.str_or("payload", "")?,
+            .None => "".clone(),
+        }
+    } catch { _ => "".clone() }
+    out
+}
+
+pub fn cache_text(db: str, key: str, payload: str, now_ms: u64) -> bool needs { std.sys.Process } {
+    cache_stations(db, key, payload, now_ms)
+}
+
+pub fn load_cached_text(db: str, key: str) -> str needs { std.sys.Process } {
+    load_cached_stations(db, key)
+}
+
+pub fn cache_get_updated_at(db: str, key: str) -> u64 needs { std.sys.Process } {
+    let k = sql_quote(key)
+    let json = query_json(db.clone(), "SELECT updated_at FROM station_cache WHERE cache_key='$k' LIMIT 1;".clone())
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out: u64 = try {
+        match root.next_elem()? {
+            .Some(el) => el.u64_or("updated_at", 0u64)?,
+            .None => 0u64,
+        }
+    } catch { _ => 0u64 }
+    out
+}
+
+pub fn cache_age_ms(db: str, key: str, now_ms: u64) -> u64 needs { std.sys.Process } {
+    let updated = cache_get_updated_at(db, key)
+    if updated == 0u64 { return now_ms }
+    if now_ms < updated { 0u64 } else { now_ms - updated }
+}
+
+pub fn is_cache_fresh(db: str, key: str, now_ms: u64, ttl_ms: u64) -> bool needs { std.sys.Process } {
+    let updated = cache_get_updated_at(db, key)
+    if updated == 0u64 { return false }
+    if now_ms < updated { return true }
+    (now_ms - updated) <= ttl_ms
+}
+
+pub fn load_cached_stations_if_fresh(db: str, key: str, now_ms: u64, ttl_ms: u64) -> str needs { std.sys.Process } {
+    if is_cache_fresh(db.clone(), key.clone(), now_ms, ttl_ms) {
+        load_cached_stations(db, key)
+    } else {
+        "".clone()
+    }
+}
+
+pub fn load_cached_text_if_fresh(db: str, key: str, now_ms: u64, ttl_ms: u64) -> str needs { std.sys.Process } {
+    load_cached_stations_if_fresh(db, key, now_ms, ttl_ms)
+}
+
+// ---------- Cache TTL policy defaults ----------
+
+pub fn cache_ttl_top_ms() -> u64 { 1_800_000u64 }
+pub fn cache_ttl_catalogs_ms() -> u64 { 86_400_000u64 }
+pub fn cache_ttl_search_ms() -> u64 { 604_800_000u64 }
+
+pub fn is_cache_stale(db: str, key: str, now_ms: u64, ttl_ms: u64) -> bool needs { std.sys.Process } {
+    !is_cache_fresh(db, key, now_ms, ttl_ms)
+}
+
+pub fn cache_age_text(db: str, key: str, now_ms: u64) -> str needs { std.sys.Process } {
+    let updated = cache_get_updated_at(db, key)
+    if updated == 0u64 { return "never".clone() }
+    let age = if now_ms < updated { 0u64 } else { now_ms - updated }
+    if age < 1_000u64 { return "just now".clone() }
+    let secs = age / 1_000u64
+    if secs < 60u64 { return "$secs".clone() + "s ago" }
+    let mins = secs / 60u64
+    if mins < 60u64 { return "$mins".clone() + "m ago" }
+    let hours = mins / 60u64
+    if hours < 24u64 { return "$hours".clone() + "h ago" }
+    let days = hours / 24u64
+    "$days".clone() + "d ago"
+}
+
+pub fn prune_station_cache(db: str, keep: u64) -> bool needs { std.sys.Process } {
+    // Keep most recent `keep` rows by updated_at; delete the rest. Also delete empty-key rows.
+    let _ = run_sql(db.clone(), "DELETE FROM station_cache WHERE cache_key IS NULL OR cache_key='';".clone())
+    if keep == 0u64 {
+        return run_sql(db, "DELETE FROM station_cache;".clone())
+    }
+    run_sql(db, "DELETE FROM station_cache WHERE cache_key NOT IN (SELECT cache_key FROM station_cache ORDER BY updated_at DESC LIMIT $keep);".clone())
+}
+
+pub fn prune_recent(db: str, keep: u64) -> bool needs { std.sys.Process } {
+    if keep == 0u64 { return run_sql(db, "DELETE FROM recent;".clone()) }
+    run_sql(db, "DELETE FROM recent WHERE id NOT IN (SELECT id FROM recent ORDER BY played_at DESC, id DESC LIMIT $keep);".clone())
+}
+
+pub fn prune_play_history(db: str, keep: u64) -> bool needs { std.sys.Process } {
+    if keep == 0u64 { return run_sql(db, "DELETE FROM play_history;".clone()) }
+    run_sql(db, "DELETE FROM play_history WHERE id NOT IN (SELECT id FROM play_history ORDER BY heard_at DESC, id DESC LIMIT $keep);".clone())
+}
+
+pub fn prune_pending_actions(db: str, keep: u64) -> bool needs { std.sys.Process } {
+    if keep == 0u64 { return run_sql(db, "DELETE FROM pending_actions;".clone()) }
+    // Keep newest N pending actions (by created_at desc) so the queue doesn't grow unbounded.
+    run_sql(db, "DELETE FROM pending_actions WHERE id NOT IN (SELECT id FROM pending_actions ORDER BY created_at DESC, id DESC LIMIT $keep);".clone())
+}
+
+pub fn maintenance(db: str, recent_keep: u64, play_history_keep: u64, station_cache_keep: u64, pending_keep: u64) -> bool needs { std.sys.Process } {
+    let a = prune_recent(db.clone(), recent_keep)
+    let b = prune_play_history(db.clone(), play_history_keep)
+    let c = prune_station_cache(db.clone(), station_cache_keep)
+    let d = prune_pending_actions(db.clone(), pending_keep)
+    // Also drop orphaned/empty health rows.
+    let _ = run_sql(db.clone(), "DELETE FROM station_health WHERE fail_count=0 AND last_fail_ms=0 AND last_ok_ms=0;".clone())
+    a && b && c && d
+}
+
+pub fn maintenance_defaults(db: str) -> bool needs { std.sys.Process } {
+    maintenance(db, 100u64, 500u64, 256u64, 500u64)
+}
+
+// ---------- Favorites ----------
+
+pub fn upsert_favorite(db: str, st: blood_fm.radio_browser.Station, now_ms: u64) -> bool needs { std.sys.Process } {
+    let uuid = sql_quote(st.uuid.clone())
+    let name = sql_quote(st.name.clone())
+    let url = sql_quote(st.url.clone())
+    let url_resolved = sql_quote(st.url_resolved.clone())
+    let homepage = sql_quote(st.homepage.clone())
+    let tags = sql_quote(st.tags.clone())
+    let country = sql_quote(st.country.clone())
+    let countrycode = sql_quote(st.countrycode.clone())
+    let language = sql_quote(st.language.clone())
+    let codec = sql_quote(st.codec.clone())
+    let sql = "INSERT INTO favorites(uuid,name,url,url_resolved,homepage,tags,country,countrycode,language,codec,bitrate,votes,clickcount,hls,added_at) VALUES('$uuid','$name','$url','$url_resolved','$homepage','$tags','$country','$countrycode','$language','$codec',${st.bitrate},${st.votes},${st.clickcount},${st.hls},$now_ms) ON CONFLICT(uuid) DO UPDATE SET name=excluded.name,url=excluded.url,url_resolved=excluded.url_resolved,homepage=excluded.homepage,tags=excluded.tags,country=excluded.country,countrycode=excluded.countrycode,language=excluded.language,codec=excluded.codec,bitrate=excluded.bitrate,votes=excluded.votes,clickcount=excluded.clickcount,hls=excluded.hls;"
+    run_sql(db, sql)
+}
+
+pub fn remove_favorite(db: str, uuid: str) -> bool needs { std.sys.Process } {
+    let id = sql_quote(uuid)
+    run_sql(db, "DELETE FROM favorites WHERE uuid='$id';".clone())
+}
+
+pub fn load_favorites(db: str) -> Vec<blood_fm.radio_browser.Station> needs { std.sys.Process } {
+    let json = query_json(db, "SELECT uuid,name,url,url_resolved,homepage,tags,country,countrycode,language,codec,bitrate,votes,clickcount,hls FROM favorites ORDER BY added_at DESC;".clone())
+    blood_fm.radio_browser.parse_stations(json)
+}
+
+// ---------- Recent ----------
+
+pub fn add_recent(db: str, st: blood_fm.radio_browser.Station, now_ms: u64) -> bool needs { std.sys.Process } {
+    let uuid = sql_quote(st.uuid.clone())
+    let name = sql_quote(st.name.clone())
+    let url = sql_quote(st.url.clone())
+    let urlr = sql_quote(st.url_resolved.clone())
+    let home = sql_quote(st.homepage.clone())
+    let tags = sql_quote(st.tags.clone())
+    let country = sql_quote(st.country.clone())
+    let cc = sql_quote(st.countrycode.clone())
+    let lang = sql_quote(st.language.clone())
+    let codec = sql_quote(st.codec.clone())
+    let ok = run_sql(db.clone(), "INSERT INTO recent(uuid,name,url,url_resolved,homepage,tags,country,countrycode,language,codec,bitrate,votes,clickcount,hls,played_at) VALUES('$uuid','$name','$url','$urlr','$home','$tags','$country','$cc','$lang','$codec',${st.bitrate},${st.votes},${st.clickcount},${st.hls},$now_ms);".clone())
+    if !ok {
+        let _ = run_sql(db.clone(), "INSERT INTO recent(uuid,name,url_resolved,played_at) VALUES('$uuid','$name','$urlr',$now_ms);".clone())
+    }
+    // keep last 100
+    run_sql(db, "DELETE FROM recent WHERE id NOT IN (SELECT id FROM recent ORDER BY played_at DESC LIMIT 100);".clone())
+}
+
+pub fn load_recent(db: str) -> Vec<blood_fm.radio_browser.Station> needs { std.sys.Process } {
+    let json = query_json(db, "SELECT uuid,name,COALESCE(url,'') as url,COALESCE(url_resolved,'') as url_resolved,COALESCE(homepage,'') as homepage,COALESCE(tags,'') as tags,COALESCE(country,'') as country,COALESCE(countrycode,'') as countrycode,COALESCE(language,'') as language,COALESCE(codec,'') as codec,COALESCE(bitrate,0) as bitrate,COALESCE(votes,0) as votes,COALESCE(clickcount,0) as clickcount,COALESCE(hls,0) as hls FROM recent ORDER BY played_at DESC LIMIT 50;".clone())
+    blood_fm.radio_browser.parse_stations(json)
+}
+
+pub fn load_recent_all(db: str, limit: u64) -> Vec<blood_fm.radio_browser.Station> needs { std.sys.Process } {
+    let lim = if limit == 0u64 { 100u64 } else { limit }
+    let json = query_json(db, "SELECT uuid,name,COALESCE(url,'') as url,COALESCE(url_resolved,'') as url_resolved,COALESCE(homepage,'') as homepage,COALESCE(tags,'') as tags,COALESCE(country,'') as country,COALESCE(countrycode,'') as countrycode,COALESCE(language,'') as language,COALESCE(codec,'') as codec,COALESCE(bitrate,0) as bitrate,COALESCE(votes,0) as votes,COALESCE(clickcount,0) as clickcount,COALESCE(hls,0) as hls FROM recent ORDER BY played_at DESC, id DESC LIMIT $lim;".clone())
+    blood_fm.radio_browser.parse_stations(json)
+}
+
+pub fn clear_recent(db: str) -> bool needs { std.sys.Process } {
+    run_sql(db, "DELETE FROM recent;".clone())
+}
+
+fn index_of_byte(s: str, needle: u8) -> Option<u64> {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == needle { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Load recent play history as display lines ("[ts] Station (Country)") newest-first.
+pub fn load_recent_history_lines(db: str, limit: u64) -> Vec<str> needs { std.sys.Process } {
+    let lim = if limit == 0u64 { 50u64 } else { limit }
+    let sql = "SELECT CASE WHEN played_at > 1000000000000 THEN datetime(played_at/1000,'unixepoch','localtime') ELSE '' END || '|' || REPLACE(COALESCE(name,''),'|','/') || '|' || REPLACE(COALESCE(country,''),'|','/') FROM recent ORDER BY played_at DESC, id DESC LIMIT $lim;".clone()
+    let cmd = std.sys.command("sqlite3")
+    cmd.args.push("-noheader".clone())
+    cmd.args.push("-list".clone())
+    cmd.args.push(db.clone())
+    cmd.args.push(sql)
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    let lines = Vec.new<str>()
+    match out {
+        .Some(o) => {
+            let body = std.text.from_utf8_lossy(o.stdout)
+            let i = 0u64
+            let start = 0u64
+            while i <= body.len() {
+                if i == body.len() || body.byte(i) == 10u8 {
+                    let line = std.text.trim(body[start..i].clone())
+                    if line.len() > 0u64 {
+                        // parse ts|name|country
+                        let p1 = index_of_byte(line, 124u8)
+                        match p1 {
+                            .Some(a) => {
+                                let ts = line[0..a].clone()
+                                let rest = line[a+1u64..line.len()].clone()
+                                let p2 = index_of_byte(rest, 124u8)
+                                let name = match p2 { .Some(b) => rest[0..b].clone(), .None => rest.clone() }
+                                let country = match p2 { .Some(b) => rest[b+1u64..rest.len()].clone(), .None => "".clone() }
+                                if name.len() > 0u64 {
+                                    let disp = if country.len() > 0u64 { "[$ts] $name ($country)".clone() } else { "[$ts] $name".clone() }
+                                    lines.push(disp)
+                                }
+                            },
+                            .None => { lines.push(line) },
+                        }
+                    }
+                    start = i + 1u64
+                }
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    lines
+}
+
+// ---------- Settings (typed) ----------
+
+pub fn set_setting(db: str, key: str, value: str) -> bool needs { std.sys.Process } {
+    let k = sql_quote(key)
+    let v = sql_quote(value)
+    run_sql(db, "INSERT INTO settings(key,value) VALUES('$k','$v') ON CONFLICT(key) DO UPDATE SET value=excluded.value;".clone())
+}
+
+pub fn get_setting(db: str, key: str) -> str needs { std.sys.Process } {
+    let k = sql_quote(key)
+    query_first_str(db, "SELECT value FROM settings WHERE key='$k' LIMIT 1;".clone(), "value".clone())
+}
+
+pub fn set_setting_u64(db: str, key: str, value: u64) -> bool needs { std.sys.Process } {
+    set_setting(db, key, "$value".clone())
+}
+
+pub fn get_setting_u64(db: str, key: str, default_val: u64) -> u64 needs { std.sys.Process } {
+    let v = get_setting(db, key)
+    if std.text.trim(v.clone()).len() == 0u64 { return default_val }
+    parse_u64_dec(v, default_val)
+}
+
+pub fn set_setting_bool(db: str, key: str, value: bool) -> bool needs { std.sys.Process } {
+    set_setting(db, key, bool_to_str(value))
+}
+
+pub fn get_setting_bool(db: str, key: str, default_val: bool) -> bool needs { std.sys.Process } {
+    let v = get_setting(db, key)
+    if std.text.trim(v.clone()).len() == 0u64 { return default_val }
+    parse_bool_str(v, default_val)
+}
+
+// Session-state convenience helpers (persist last tab/station/volume/mode).
+pub fn save_last_tab(db: str, tab_name: str) -> bool needs { std.sys.Process } {
+    set_setting(db, "last_tab".clone(), tab_name)
+}
+
+pub fn load_last_tab(db: str) -> str needs { std.sys.Process } {
+    get_setting(db, "last_tab".clone())
+}
+
+pub fn save_last_station(db: str, uuid: str, url: str, name: str) -> bool needs { std.sys.Process } {
+    let a = set_setting(db.clone(), "last_station_uuid".clone(), uuid)
+    let b = set_setting(db.clone(), "last_station_url".clone(), url)
+    let c = set_setting(db, "last_station_name".clone(), name)
+    a && b && c
+}
+
+pub fn load_last_station_uuid(db: str) -> str needs { std.sys.Process } { get_setting(db, "last_station_uuid".clone()) }
+pub fn load_last_station_url(db: str) -> str needs { std.sys.Process } { get_setting(db, "last_station_url".clone()) }
+pub fn load_last_station_name(db: str) -> str needs { std.sys.Process } { get_setting(db, "last_station_name".clone()) }
+
+pub fn save_volume(db: str, volume: u64) -> bool needs { std.sys.Process } {
+    set_setting_u64(db, "volume".clone(), volume)
+}
+
+pub fn load_volume(db: str, default_val: u64) -> u64 needs { std.sys.Process } {
+    get_setting_u64(db, "volume".clone(), default_val)
+}
+
+pub fn save_mode(db: str, mode: str) -> bool needs { std.sys.Process } {
+    set_setting(db, "last_mode".clone(), mode)
+}
+
+pub fn load_mode(db: str) -> str needs { std.sys.Process } {
+    get_setting(db, "last_mode".clone())
+}
+
+// Theme / UI prefs
+pub fn save_theme(db: str, theme: str) -> bool needs { std.sys.Process } {
+    set_setting(db, "ui_theme".clone(), theme)
+}
+
+pub fn load_theme(db: str) -> str needs { std.sys.Process } {
+    get_setting(db, "ui_theme".clone())
+}
+
+pub fn save_mini_mode(db: str, enabled: bool) -> bool needs { std.sys.Process } {
+    set_setting_bool(db, "ui_mini_mode".clone(), enabled)
+}
+
+pub fn load_mini_mode(db: str, default_val: bool) -> bool needs { std.sys.Process } {
+    get_setting_bool(db, "ui_mini_mode".clone(), default_val)
+}
+
+// Filter preferences (browse/search UI state)
+pub fn save_filter_text(db: str, value: str) -> bool needs { std.sys.Process } { set_setting(db, "filter_text".clone(), value) }
+pub fn load_filter_text(db: str) -> str needs { std.sys.Process } { get_setting(db, "filter_text".clone()) }
+
+pub fn save_filter_country(db: str, value: str) -> bool needs { std.sys.Process } { set_setting(db, "filter_country".clone(), value) }
+pub fn load_filter_country(db: str) -> str needs { std.sys.Process } { get_setting(db, "filter_country".clone()) }
+
+pub fn save_filter_language(db: str, value: str) -> bool needs { std.sys.Process } { set_setting(db, "filter_language".clone(), value) }
+pub fn load_filter_language(db: str) -> str needs { std.sys.Process } { get_setting(db, "filter_language".clone()) }
+
+pub fn save_filter_tag(db: str, value: str) -> bool needs { std.sys.Process } { set_setting(db, "filter_tag".clone(), value) }
+pub fn load_filter_tag(db: str) -> str needs { std.sys.Process } { get_setting(db, "filter_tag".clone()) }
+
+pub fn save_filter_bitrate_min(db: str, value: u64) -> bool needs { std.sys.Process } { set_setting_u64(db, "filter_bitrate_min".clone(), value) }
+pub fn load_filter_bitrate_min(db: str, default_val: u64) -> u64 needs { std.sys.Process } { get_setting_u64(db, "filter_bitrate_min".clone(), default_val) }
+
+pub fn save_filter_hide_broken(db: str, value: bool) -> bool needs { std.sys.Process } { set_setting_bool(db, "filter_hide_broken".clone(), value) }
+pub fn load_filter_hide_broken(db: str, default_val: bool) -> bool needs { std.sys.Process } { get_setting_bool(db, "filter_hide_broken".clone(), default_val) }
+
+// ---------- Offline queue (pending actions) ----------
+
+@derive(std.Json)
+pub struct ClickActionPayload {
+    pub station_uuid: str,
+}
+
+@derive(std.Json)
+pub struct FavoriteActionPayload {
+    pub station_uuid: str,
+    pub action: str,
+}
+
+pub fn build_click_payload_json(station_uuid: str) -> str {
+    std.json.encode<ClickActionPayload>(ClickActionPayload { station_uuid: station_uuid })
+}
+
+pub fn build_favorite_payload_json(station_uuid: str, action: str) -> str {
+    std.json.encode<FavoriteActionPayload>(FavoriteActionPayload { station_uuid: station_uuid, action: action })
+}
+
+pub fn enqueue_click(db: str, station_uuid: str, now_ms: u64) -> bool needs { std.sys.Process } {
+    enqueue_action(db, "click".clone(), build_click_payload_json(station_uuid), now_ms)
+}
+
+pub fn enqueue_favorite_action(db: str, station_uuid: str, action: str, now_ms: u64) -> bool needs { std.sys.Process } {
+    enqueue_action(db, "favorite".clone(), build_favorite_payload_json(station_uuid, action), now_ms)
+}
+
+pub fn enqueue_favorite(db: str, station_uuid: str, is_favorite_now: bool, now_ms: u64) -> bool needs { std.sys.Process } {
+    let action = if is_favorite_now { "remove".clone() } else { "add".clone() }
+    enqueue_favorite_action(db, station_uuid, action, now_ms)
+}
+
+pub fn enqueue_action(db: str, kind: str, payload_json: str, now_ms: u64) -> bool needs { std.sys.Process } {
+    let k = sql_quote(kind)
+    let p = sql_quote(payload_json)
+    run_sql(db, "INSERT INTO pending_actions(kind,payload_json,created_at) VALUES('$k','$p',$now_ms);".clone())
+}
+
+pub fn list_pending_actions(db: str, limit: u64) -> Vec<PendingAction> needs { std.sys.Process } {
+    let lim = if limit == 0u64 { 100u64 } else { limit }
+    let json = query_json(db, "SELECT id,kind,payload_json,created_at FROM pending_actions ORDER BY created_at ASC, id ASC LIMIT $lim;".clone())
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out = Vec.new<PendingAction>()
+    let _ = try {
+        let done = false
+        while !done {
+            match root.next_elem()? {
+                .Some(el) => {
+                    let id = el.u64_or("id", 0u64)?
+                    let kind = el.str_or("kind", "")?
+                    let payload = el.str_or("payload_json", "")?
+                    let created_at = el.u64_or("created_at", 0u64)?
+                    out.push(PendingAction { id: id, kind: kind, payload_json: payload, created_at: created_at })
+                },
+                .None => { done = true },
+            }
+        }
+        true
+    } catch { _ => false }
+    out
+}
+
+pub fn delete_pending_action(db: str, id: u64) -> bool needs { std.sys.Process } {
+    run_sql(db, "DELETE FROM pending_actions WHERE id=$id;".clone())
+}
+
+pub fn clear_pending_actions(db: str) -> bool needs { std.sys.Process } {
+    run_sql(db, "DELETE FROM pending_actions;".clone())
+}
+
+pub fn pending_action_count(db: str) -> u64 needs { std.sys.Process } {
+    let json = query_json(db.clone(), "SELECT COUNT(*) AS c FROM pending_actions;".clone())
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out: u64 = try {
+        match root.next_elem()? {
+            .Some(el) => el.u64_or("c", 0u64)?,
+            .None => 0u64,
+        }
+    } catch { _ => 0u64 }
+    out
+}
+
+// ---------- Now-playing / station history ----------
+
+pub fn add_play_history(db: str, station_uuid: str, title: str, artist: str, heard_at: u64) -> bool needs { std.sys.Process } {
+    let uuid = sql_quote(station_uuid)
+    let t = sql_quote(title)
+    let a = sql_quote(artist)
+    let ok = run_sql(db.clone(), "INSERT INTO play_history(station_uuid,title,artist,heard_at) VALUES('$uuid','$t','$a',$heard_at);".clone())
+    if ok {
+        // keep last 500 entries total
+        let _ = run_sql(db, "DELETE FROM play_history WHERE id NOT IN (SELECT id FROM play_history ORDER BY heard_at DESC, id DESC LIMIT 500);".clone())
+    }
+    ok
+}
+
+pub fn load_play_history(db: str, station_uuid: str, limit: u64) -> Vec<PlayHistoryEntry> needs { std.sys.Process } {
+    let lim = if limit == 0u64 { 50u64 } else { limit }
+    let json = if station_uuid.len() == 0u64 {
+        query_json(db, "SELECT station_uuid,title,artist,heard_at FROM play_history ORDER BY heard_at DESC, id DESC LIMIT $lim;".clone())
+    } else {
+        let u = sql_quote(station_uuid)
+        query_json(db, "SELECT station_uuid,title,artist,heard_at FROM play_history WHERE station_uuid='$u' ORDER BY heard_at DESC, id DESC LIMIT $lim;".clone())
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out = Vec.new<PlayHistoryEntry>()
+    let _ = try {
+        let done = false
+        while !done {
+            match root.next_elem()? {
+                .Some(el) => {
+                    let su = el.str_or("station_uuid", "")?
+                    let title = el.str_or("title", "")?
+                    let artist = el.str_or("artist", "")?
+                    let heard_at = el.u64_or("heard_at", 0u64)?
+                    out.push(PlayHistoryEntry { station_uuid: su, title: title, artist: artist, heard_at: heard_at })
+                },
+                .None => { done = true },
+            }
+        }
+        true
+    } catch { _ => false }
+    out
+}
+
+pub fn clear_play_history(db: str) -> bool needs { std.sys.Process } {
+    run_sql(db, "DELETE FROM play_history;".clone())
+}
+
+// ---------- Station health / failure cache ----------
+
+pub fn get_station_health(db: str, station_uuid: str) -> StationHealth needs { std.sys.Process } {
+    let u = sql_quote(station_uuid.clone())
+    let json = query_json(db, "SELECT station_uuid, fail_count, last_fail_ms, last_ok_ms FROM station_health WHERE station_uuid='$u' LIMIT 1;".clone())
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out: StationHealth = try {
+        match root.next_elem()? {
+            .Some(el) => StationHealth {
+                station_uuid: el.str_or("station_uuid", station_uuid.clone())?,
+                fail_count: el.u64_or("fail_count", 0u64)?,
+                last_fail_ms: el.u64_or("last_fail_ms", 0u64)?,
+                last_ok_ms: el.u64_or("last_ok_ms", 0u64)?,
+            },
+            .None => StationHealth { station_uuid: station_uuid.clone(), fail_count: 0u64, last_fail_ms: 0u64, last_ok_ms: 0u64 },
+        }
+    } catch { _ => StationHealth { station_uuid: station_uuid, fail_count: 0u64, last_fail_ms: 0u64, last_ok_ms: 0u64 } }
+    out
+}
+
+pub fn upsert_station_health(db: str, h: StationHealth) -> bool needs { std.sys.Process } {
+    let u = sql_quote(h.station_uuid.clone())
+    let fc = h.fail_count
+    let lf = h.last_fail_ms
+    let lo = h.last_ok_ms
+    run_sql(db, "INSERT INTO station_health(station_uuid,fail_count,last_fail_ms,last_ok_ms) VALUES('$u',$fc,$lf,$lo) ON CONFLICT(station_uuid) DO UPDATE SET fail_count=excluded.fail_count,last_fail_ms=excluded.last_fail_ms,last_ok_ms=excluded.last_ok_ms;".clone())
+}
+
+pub fn record_station_failure(db: str, station_uuid: str, now_ms: u64) -> bool needs { std.sys.Process } {
+    let cur = get_station_health(db.clone(), station_uuid.clone())
+    let next = StationHealth {
+        station_uuid: station_uuid,
+        fail_count: cur.fail_count + 1u64,
+        last_fail_ms: now_ms,
+        last_ok_ms: cur.last_ok_ms,
+    }
+    upsert_station_health(db, next)
+}
+
+pub fn record_station_success(db: str, station_uuid: str, now_ms: u64) -> bool needs { std.sys.Process } {
+    let cur = get_station_health(db.clone(), station_uuid.clone())
+    let next = StationHealth {
+        station_uuid: station_uuid,
+        fail_count: 0u64,
+        last_fail_ms: cur.last_fail_ms,
+        last_ok_ms: now_ms,
+    }
+    upsert_station_health(db, next)
+}
+
+pub fn clear_station_health(db: str, station_uuid: str) -> bool needs { std.sys.Process } {
+    let u = sql_quote(station_uuid)
+    run_sql(db, "DELETE FROM station_health WHERE station_uuid='$u';".clone())
+}
+
+// ---------- Export / Import ----------
+
+fn load_all_settings(db: str) -> Vec<SettingEntry> needs { std.sys.Process } {
+    let json = query_json(db, "SELECT key,value FROM settings ORDER BY key ASC;".clone())
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out = Vec.new<SettingEntry>()
+    let _ = try {
+        let done = false
+        while !done {
+            match root.next_elem()? {
+                .Some(el) => {
+                    let k = el.str_or("key", "")?
+                    let v = el.str_or("value", "")?
+                    if k.len() > 0u64 {
+                        out.push(SettingEntry { key: k, value: v })
+                    }
+                },
+                .None => { done = true },
+            }
+        }
+        true
+    } catch { _ => false }
+    out
+}
+
+pub fn export_favorites_settings_json(db: str, now_ms: u64) -> str needs { std.sys.Process } {
+    let favs = load_favorites(db.clone())
+    let settings = load_all_settings(db.clone())
+    let ver = get_schema_version(db)
+    let bundle = ExportBundle {
+        schema_version: ver,
+        exported_at: now_ms,
+        favorites: favs,
+        settings: settings,
+    }
+    std.json.encode<ExportBundle>(bundle)
+}
+
+pub fn export_to_file(db: str, path: str, now_ms: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let json = export_favorites_settings_json(db, now_ms)
+    blood_fm.config.write_text_atomic(path, json)
+}
+
+pub fn import_favorites_json(db: str, json: str, now_ms: u64) -> u64 needs { std.sys.Process } {
+    // Accept either a raw station array or an ExportBundle with "favorites".
+    let imported = 0u64
+    // Try bundle first
+    let bundle_try: Option<ExportBundle> = try {
+        Option.Some(std.json.decode<ExportBundle>(json.clone())?)
+    } catch { _ => Option.None }
+    match bundle_try {
+        .Some(bundle) => {
+            for st in bundle.favorites {
+                if st.uuid.len() > 0u64 || st.url_resolved.len() > 0u64 || st.url.len() > 0u64 {
+                    let _ = upsert_favorite(db.clone(), st, now_ms)
+                    imported = imported + 1u64
+                }
+            }
+            // also restore settings if present
+            for entry in bundle.settings {
+                if entry.key.len() > 0u64 {
+                    let _ = set_setting(db.clone(), entry.key, entry.value)
+                }
+            }
+            return imported
+        },
+        .None => {},
+    }
+    // Fallback: raw array of stations
+    let arr_try: Option<Vec<blood_fm.radio_browser.Station>> = try {
+        Option.Some(std.json.decode<Vec<blood_fm.radio_browser.Station>>(json)?)
+    } catch { _ => Option.None }
+    match arr_try {
+        .Some(stations) => {
+            for st in stations {
+                if st.uuid.len() > 0u64 || st.url_resolved.len() > 0u64 || st.url.len() > 0u64 {
+                    let _ = upsert_favorite(db.clone(), st, now_ms)
+                    imported = imported + 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    imported
+}
+
+pub fn import_favorites_from_file(db: str, path: str, now_ms: u64) -> u64 needs { std.sys.Process, std.sys.Fs } {
+    let text = match blood_fm.config.read_text_opt(path) {
+        .Some(t) => t,
+        .None => return 0u64,
+    }
+    import_favorites_json(db, text, now_ms)
+}
+
+// ---------- Recent export/import helpers ----------
+
+pub fn export_recent_json(db: str, limit: u64) -> str needs { std.sys.Process } {
+    let items = load_recent_all(db, limit)
+    std.json.encode<Vec<blood_fm.radio_browser.Station>>(items)
+}
+
+pub fn import_recent_json(db: str, json: str, now_ms: u64) -> u64 needs { std.sys.Process } {
+    let arr_try: Option<Vec<blood_fm.radio_browser.Station>> = try {
+        Option.Some(std.json.decode<Vec<blood_fm.radio_browser.Station>>(json)?)
+    } catch { _ => Option.None }
+    let imported = 0u64
+    match arr_try {
+        .Some(stations) => {
+            // Preserve order: input is expected newest-first.
+            for st in stations {
+                if st.uuid.len() > 0u64 || st.url_resolved.len() > 0u64 || st.url.len() > 0u64 {
+                    let ts = if now_ms >= imported { now_ms - imported } else { 0u64 }
+                    let _ = add_recent(db.clone(), st, ts)
+                    imported = imported + 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    imported
+}
+
+pub fn import_recent_from_file(db: str, path: str, now_ms: u64) -> u64 needs { std.sys.Process, std.sys.Fs } {
+    let text = match blood_fm.config.read_text_opt(path) {
+        .Some(t) => t,
+        .None => return 0u64,
+    }
+    import_recent_json(db, text, now_ms)
+}
+
+// ---------- Play history export/import helpers ----------
+
+pub fn export_play_history_json(db: str, station_uuid: str, limit: u64) -> str needs { std.sys.Process } {
+    let items = load_play_history(db, station_uuid, limit)
+    std.json.encode<Vec<PlayHistoryEntry>>(items)
+}
+
+pub fn import_play_history_json(db: str, json: str) -> u64 needs { std.sys.Process } {
+    let arr_try: Option<Vec<PlayHistoryEntry>> = try {
+        Option.Some(std.json.decode<Vec<PlayHistoryEntry>>(json)?)
+    } catch { _ => Option.None }
+    let imported = 0u64
+    match arr_try {
+        .Some(entries) => {
+            for e in entries {
+                if e.station_uuid.len() > 0u64 {
+                    let uuid = sql_quote(e.station_uuid.clone())
+                    let t = sql_quote(e.title.clone())
+                    let a = sql_quote(e.artist.clone())
+                    let heard_at = e.heard_at
+                    let ok = run_sql(db.clone(), "INSERT INTO play_history(station_uuid,title,artist,heard_at) VALUES('$uuid','$t','$a',$heard_at);".clone())
+                    if ok { imported = imported + 1u64 }
+                }
+            }
+            // Keep bounded after bulk import.
+            let _ = prune_play_history(db, 500u64)
+        },
+        .None => {},
+    }
+    imported
+}
+
+pub fn import_play_history_from_file(db: str, path: str) -> u64 needs { std.sys.Process, std.sys.Fs } {
+    let text = match blood_fm.config.read_text_opt(path) {
+        .Some(t) => t,
+        .None => return 0u64,
+    }
+    import_play_history_json(db, text)
+}
+
+// ---------- Full export/import (v2 bundle) ----------
+
+pub fn export_full_json(db: str, now_ms: u64) -> str needs { std.sys.Process } {
+    let favs = load_favorites(db.clone())
+    let settings = load_all_settings(db.clone())
+    let recent = load_recent_all(db.clone(), 100u64)
+    let history = load_play_history(db.clone(), "".clone(), 500u64)
+    let ver = get_schema_version(db)
+    let bundle = ExportBundleV2 {
+        schema_version: ver,
+        exported_at: now_ms,
+        favorites: favs,
+        settings: settings,
+        recent: recent,
+        play_history: history,
+    }
+    std.json.encode<ExportBundleV2>(bundle)
+}
+
+pub fn export_full_to_file(db: str, path: str, now_ms: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let json = export_full_json(db, now_ms)
+    blood_fm.config.write_text_atomic(path, json)
+}
+
+pub fn import_full_json(db: str, json: str, now_ms: u64) -> u64 needs { std.sys.Process } {
+    // Prefer v2 bundle (includes recent + play_history).
+    let v2_try: Option<ExportBundleV2> = try {
+        Option.Some(std.json.decode<ExportBundleV2>(json.clone())?)
+    } catch { _ => Option.None }
+    match v2_try {
+        .Some(bundle) => {
+            let imported = 0u64
+            // settings
+            for entry in bundle.settings {
+                if entry.key.len() > 0u64 {
+                    let _ = set_setting(db.clone(), entry.key, entry.value)
+                    imported = imported + 1u64
+                }
+            }
+            // favorites
+            for st in bundle.favorites {
+                if st.uuid.len() > 0u64 || st.url_resolved.len() > 0u64 || st.url.len() > 0u64 {
+                    let _ = upsert_favorite(db.clone(), st, now_ms)
+                    imported = imported + 1u64
+                }
+            }
+            // recent (preserve order as best-effort; input expected newest-first)
+            let rimported = 0u64
+            for st in bundle.recent {
+                if st.uuid.len() > 0u64 || st.url_resolved.len() > 0u64 || st.url.len() > 0u64 {
+                    let ts = if now_ms >= rimported { now_ms - rimported } else { 0u64 }
+                    let _ = add_recent(db.clone(), st, ts)
+                    imported = imported + 1u64
+                    rimported = rimported + 1u64
+                }
+            }
+            // play history
+            for e in bundle.play_history {
+                if e.station_uuid.len() > 0u64 {
+                    let uuid = sql_quote(e.station_uuid.clone())
+                    let t = sql_quote(e.title.clone())
+                    let a = sql_quote(e.artist.clone())
+                    let heard_at = e.heard_at
+                    let ok = run_sql(db.clone(), "INSERT INTO play_history(station_uuid,title,artist,heard_at) VALUES('$uuid','$t','$a',$heard_at);".clone())
+                    if ok { imported = imported + 1u64 }
+                }
+            }
+            let _ = prune_play_history(db.clone(), 500u64)
+            let _ = prune_recent(db, 100u64)
+            return imported
+        },
+        .None => {},
+    }
+
+    // Fallback to v1/raw favorites import behavior (backward compat).
+    import_favorites_json(db, json, now_ms)
+}
+
+pub fn import_full_from_file(db: str, path: str, now_ms: u64) -> u64 needs { std.sys.Process, std.sys.Fs } {
+    let text = match blood_fm.config.read_text_opt(path) {
+        .Some(t) => t,
+        .None => return 0u64,
+    }
+    import_full_json(db, text, now_ms)
+}

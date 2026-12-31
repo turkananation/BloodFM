@@ -1,0 +1,1318 @@
+namespace blood_fm
+
+
+fn ms_now() -> u64 {
+    std.perf.now_ns() / 1_000_000u64
+}
+
+/// Wall-clock epoch milliseconds (for persisted timestamps). Falls back to 0.
+fn wall_ms_now() -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c".clone())
+    cmd.args.push("date +%s%3N 2>/dev/null || date +%s000".clone())
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    match out {
+        .Some(o) => {
+            let s = std.text.trim(std.text.from_utf8_lossy(o.stdout))
+            parse_u64_dec(s)
+        },
+        .None => 0u64,
+    }
+}
+
+fn fmt_wall_ts(wall_ms: u64) -> str needs { std.sys.Process } {
+    if wall_ms == 0u64 { return "".clone() }
+    let secs = wall_ms / 1000u64
+    let cmd = std.sys.command("date")
+    cmd.args.push("-d".clone())
+    cmd.args.push("@$secs".clone())
+    cmd.args.push("+%Y-%m-%d %H:%M:%S".clone())
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    match out {
+        .Some(o) => {
+            let s = std.text.trim(std.text.from_utf8_lossy(o.stdout))
+            if s.len() > 0u64 { s } else { "".clone() }
+        },
+        .None => "".clone(),
+    }
+}
+
+fn ns_from_ms(ms: u64) -> u64 {
+    std.perf.now_ns() + ms * 1_000_000u64
+}
+
+fn arg_eq(a: str, b: str) -> bool { a == b }
+
+fn parse_percent_from_text(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let i = 0u64
+    let seen_num = false
+    let val = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 48u8 && b <= 57u8 {
+            seen_num = true
+            val = val * 10u64 + (b - 48u8).to_u64()
+        } else if seen_num {
+            // stop at first non-digit after number
+            if b == 37u8 { return val } // %
+            // keep scanning in case there are earlier numbers; but for pactl first % is fine
+            return val
+        }
+        i = i + 1u64
+    }
+    if seen_num { val } else { 0u64 }
+}
+
+fn read_sys_volume() -> (u64, bool, bool) needs { std.sys.Process } {
+    // Try wpctl (PipeWire)
+    let cmd = std.sys.command("wpctl")
+    cmd.args.push("get-volume".clone())
+    cmd.args.push("@DEFAULT_AUDIO_SINK@".clone())
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    match out {
+        .Some(o) => {
+            let ok = match o.status { std.sys.Exit.Code { code } => code == 0u8, _ => false }
+            if ok {
+                let s = o.stdout
+                let muted = std.text.contains(s, "MUTED")
+                let pct = 0u64
+                let bytes = std.bytes.of_str(s)
+                let i = 0u64
+                let seen_dot = false
+                let int_part = 0u64
+                let frac_part = 0u64
+                let frac_digits = 0u64
+                let seen_num = false
+                while i < bytes.len() {
+                    let b = bytes[i]
+                    if b >= 48u8 && b <= 57u8 {
+                        seen_num = true
+                        let d = (b - 48u8).to_u64()
+                        if !seen_dot { int_part = int_part * 10u64 + d }
+                        else if frac_digits < 2u64 { frac_part = frac_part * 10u64 + d; frac_digits = frac_digits + 1u64 }
+                    } else if b == 46u8 && seen_num {
+                        seen_dot = true
+                    } else if seen_num {
+                        break
+                    }
+                    i = i + 1u64
+                }
+                if seen_num {
+                    if frac_digits == 1u64 { frac_part = frac_part * 10u64 }
+                    pct = int_part * 100u64 + frac_part
+                    return (pct, muted, true)
+                }
+            }
+        },
+        .None => {},
+    }
+    // Fallback: pactl
+    let cmd2 = std.sys.command("pactl")
+    cmd2.args.push("get-sink-volume".clone())
+    cmd2.args.push("@DEFAULT_SINK@".clone())
+    let out2: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd2)?) } catch { _ => Option.None }
+    match out2 {
+        .Some(o2) => {
+            let ok2 = match o2.status { std.sys.Exit.Code { code } => code == 0u8, _ => false }
+            if ok2 {
+                let pct = parse_percent_from_text(o2.stdout.clone())
+                // mute
+                let cmdm = std.sys.command("pactl")
+                cmdm.args.push("get-sink-mute".clone())
+                cmdm.args.push("@DEFAULT_SINK@".clone())
+                let outm: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmdm)?) } catch { _ => Option.None }
+                let muted = match outm {
+                    .Some(om) => std.text.contains(om.stdout, "yes"),
+                    .None => false,
+                }
+                if pct > 0u64 || std.text.contains(o2.stdout, "%") { return (pct, muted, true) }
+            }
+        },
+        .None => {},
+    }
+    (0u64, false, false)
+}
+
+fn set_sys_volume_delta(delta_pct: i64) needs { std.sys.Process } {
+    let cmd = std.sys.command("wpctl")
+    cmd.args.push("set-volume".clone())
+    cmd.args.push("@DEFAULT_AUDIO_SINK@".clone())
+    if delta_pct >= 0i64 {
+        cmd.args.push("${delta_pct}%+".clone())
+    } else {
+        let d = (0i64 - delta_pct).to_u64()
+        cmd.args.push("${d}%-".clone())
+    }
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    let ok = match out {
+        .Some(o) => match o.status { std.sys.Exit.Code { code } => code == 0u8, _ => false },
+        .None => false,
+    }
+    if !ok {
+        let cmd2 = std.sys.command("pactl")
+        cmd2.args.push("set-sink-volume".clone())
+        cmd2.args.push("@DEFAULT_SINK@".clone())
+        if delta_pct >= 0i64 { cmd2.args.push("+${delta_pct}%".clone()) } else { let d = (0i64 - delta_pct).to_u64(); cmd2.args.push("-${d}%".clone()) }
+        let _ = try { std.sys.Process.run_status(cmd2)? } catch { _ => std.sys.Output { stdout: "".clone(), stderr: "".clone(), status: std.sys.Exit.Code { code: 1u8 } } }
+    }
+}
+
+fn toggle_sys_mute() needs { std.sys.Process } {
+    let cmd = std.sys.command("wpctl")
+    cmd.args.push("set-mute".clone())
+    cmd.args.push("@DEFAULT_AUDIO_SINK@".clone())
+    cmd.args.push("toggle".clone())
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    let ok = match out {
+        .Some(o) => match o.status { std.sys.Exit.Code { code } => code == 0u8, _ => false },
+        .None => false,
+    }
+    if !ok {
+        let cmd2 = std.sys.command("pactl")
+        cmd2.args.push("set-sink-mute".clone())
+        cmd2.args.push("@DEFAULT_SINK@".clone())
+        cmd2.args.push("toggle".clone())
+        let _ = try { std.sys.Process.run_status(cmd2)? } catch { _ => std.sys.Output { stdout: "".clone(), stderr: "".clone(), status: std.sys.Exit.Code { code: 1u8 } } }
+    }
+}
+
+fn has_arg(args: Vec<str>, needle: str) -> bool {
+    for a in args {
+        if a == needle { return true }
+    }
+    false
+}
+
+fn arg_value(args: Vec<str>, key: str) -> str {
+    let i = 0u64
+    let n = args.len()
+    while i + 1u64 < n {
+        if args[i] == key { return args[i + 1u64].clone() }
+        i = i + 1u64
+    }
+    "".clone()
+}
+
+
+fn namecounts_to_json(items: Vec<blood_fm.radio_browser.NameCount>) -> str {
+    let out = std.text.Builder.with_capacity(items.len() * 32u64 + 2u64)
+    out.push_str("[")
+    let i = 0u64
+    for it in items {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("{\"name\":\"")
+        out.push_str(json_escape(it.name.clone()))
+        out.push_str("\",\"stationcount\":")
+        out.push_str("${it.count}".clone())
+        out.push_str("}")
+        i = i + 1u64
+    }
+    out.push_str("]")
+    out.finish()
+}
+fn json_escape(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len() + 8u64)
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 { i = i + 1u64; continue }
+        else if b < 128u8 { out.push_byte(b) }
+        else {
+            let next = std.text.next_grapheme(s, i)
+            if next > i { out.push_str_range(s, i, next - i); i = next; continue } else { i = i + 1u64; continue }
+        }
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+fn save_session(pid: u32, socket_path: str, station: str, url: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let paths = blood_fm.config.resolve_paths()
+    let sp = json_escape(socket_path)
+    let st = json_escape(station)
+    let su = json_escape(url)
+    let body = "{\"pid\":$pid,\"socket\":\"$sp\",\"station\":\"$st\",\"url\":\"$su\"}".clone()
+    let _ = blood_fm.config.write_text_atomic(paths.session_file, body)
+}
+
+fn clear_session() needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let paths = blood_fm.config.resolve_paths()
+    let _ = try { std.sys.Fs.remove(paths.session_file)? } catch { _ => () }
+}
+
+fn kill_pid(pid: u32) needs { std.sys.Process } {
+    if pid == 0u32 { return }
+    let cmd = std.sys.command("kill")
+    cmd.args.push("-TERM".clone())
+    cmd.args.push("$pid".clone())
+    let _ = try { std.sys.Process.run_status(cmd)? } catch { _ => std.sys.Output { stdout: "".clone(), stderr: "".clone(), status: std.sys.Exit.Code { code: 1u8 } } }
+}
+
+fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 { return false }
+    let cmd = std.sys.command("kill")
+    cmd.args.push("-0".clone())
+    cmd.args.push("$pid".clone())
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    match out {
+        .Some(o) => match o.status { std.sys.Exit.Code { code } => code == 0u8, _ => false },
+        .None => false,
+    }
+}
+
+fn parse_u64_dec(s: str) -> u64 {
+    let out = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 { out = out * 10u64 + (b - 48u8).to_u64() } else { break }
+        i = i + 1u64
+    }
+    out
+}
+
+fn cleanup_stale_session() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    // 1) Kill PID recorded in session (previous player owner).
+    let paths = blood_fm.config.resolve_paths()
+    let text = blood_fm.config.read_text_opt(paths.session_file.clone())
+    match text {
+        .Some(t) => {
+            let bytes = std.bytes.of_str(t)
+            let c = std.json.Cursor.new(bytes.view_of())
+            let pid = try { c.u64_or("pid", 0u64)? } catch { _ => 0u64 }
+            let socket = try { c.str_or("socket", "")? } catch { _ => "".clone() }
+            if pid > 0u64 && pid_alive(pid.to_u32()) {
+                kill_pid(pid.to_u32())
+            }
+            if socket.len() > 0u64 { std.os.unlink_quiet(socket) }
+        },
+        .None => {},
+    }
+
+    // 2) Kill any orphaned blood-fm mpv processes (prevents double audio across stale sessions).
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c".clone())
+    cmd.args.push("ps -eo pid=,args= 2>/dev/null | grep '[m]pv' | grep -- '--input-ipc-server=' | grep -E 'blood-fm|--force-window=no.*--really-quiet|--really-quiet.*--force-window=no' | awk '{print $1}'".clone())
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    match out {
+        .Some(o) => {
+            let body = std.text.from_utf8_lossy(o.stdout)
+            let i = 0u64
+            let start = 0u64
+            while i <= body.len() {
+                if i == body.len() || body.byte(i) == 10u8 {
+                    let line = std.text.trim(body[start..i].clone())
+                    if line.len() > 0u64 {
+                        let pid = parse_u64_dec(line)
+                        if pid > 0u64 { kill_pid(pid.to_u32()) }
+                    }
+                    start = i + 1u64
+                }
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+
+    // 3) Remove stale sockets and session file.
+    let run = blood_fm.config.runtime_dir()
+    let cleanup = "rm -f \"${run}/blood-fm-*.sock\" /tmp/blood-fm-*.sock 2>/dev/null; true".clone()
+    let cmd2 = std.sys.command("sh")
+    cmd2.args.push("-c".clone())
+    cmd2.args.push(cleanup)
+    let _ = try { std.sys.Process.run_status(cmd2)? } catch { _ => std.sys.Output { stdout: "".clone(), stderr: "".clone(), status: std.sys.Exit.Code { code: 0u8 } } }
+    clear_session()
+}
+
+fn persist_settings(a: blood_fm.app.App) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let paths = blood_fm.config.resolve_paths()
+    let db = blood_fm.db.db_path(paths.config_dir.clone())
+    let _ = blood_fm.db.init(db.clone())
+    let _ = blood_fm.db.save_last_station(db.clone(), a.last_station_uuid.clone(), a.pending_reconnect_url.clone(), a.last_station_name.clone())
+    let _ = blood_fm.db.save_volume(db.clone(), a.sys_volume_pct)
+    let _ = blood_fm.db.save_last_tab(db.clone(), blood_fm.app.current_tab_name(a.tab))
+    let _ = blood_fm.db.save_mode(db.clone(), if a.mini_mode { "mini".clone() } else { "full".clone() })
+    let _ = blood_fm.db.set_setting(db.clone(), "theme".clone(), a.theme_name.clone())
+    let _ = blood_fm.config.save_ui_state(paths.ui_state_file.clone(), blood_fm.config.UiState {
+        last_tab: blood_fm.app.current_tab_name(a.tab),
+        last_station_uuid: a.last_station_uuid.clone(),
+        last_station_url: a.pending_reconnect_url.clone(),
+        last_station_name: a.last_station_name.clone(),
+        volume: a.sys_volume_pct,
+        mode: if a.mini_mode { "mini".clone() } else { "full".clone() },
+    })
+}
+
+fn restore_settings(mut a: blood_fm.app.App) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let paths = blood_fm.config.resolve_paths()
+    let db = blood_fm.db.db_path(paths.config_dir.clone())
+    let _ = blood_fm.db.init(db.clone())
+    let st = blood_fm.config.load_ui_state(paths.ui_state_file.clone())
+    let last_name = st.last_station_name.clone()
+    let last_tab = if st.last_tab.len() > 0u64 { st.last_tab.clone() } else { blood_fm.db.load_last_tab(db.clone()) }
+    let mode = if st.mode.len() > 0u64 { st.mode.clone() } else { blood_fm.db.load_mode(db.clone()) }
+    a.mini_mode = mode == "mini"
+    let theme = blood_fm.db.get_setting(db.clone(), "theme".clone())
+    if theme.len() > 0u64 { a.theme_name = theme }
+    if last_tab == "Favorites" {
+        a.tab = blood_fm.app.Tab.Favorites
+        a.browse_mode = blood_fm.app.BrowseMode.Stations
+        a.stations = a.favorites.clone()
+        a.selected = 0u64
+        a.scroll = 0u64
+        a.notice = "Restored Favorites".clone()
+    } else if last_tab == "Recent" {
+        a.tab = blood_fm.app.Tab.Recent
+        a.browse_mode = blood_fm.app.BrowseMode.Stations
+        a.stations = blood_fm.db.load_recent(db.clone())
+        a.selected = 0u64
+        a.scroll = 0u64
+        a.notice = "Restored Recent".clone()
+    }
+    if last_name.len() > 0u64 {
+        if a.notice.len() == 0u64 || a.notice.starts_with("Top stations") || a.notice.starts_with("Loaded cached") {
+            a.notice = "Welcome back. Last station: $last_name".clone()
+        } else {
+            a.notice = "${a.notice} | Last: $last_name".clone()
+        }
+    }
+}
+
+fn stop_background_session() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let paths = blood_fm.config.resolve_paths()
+    let had = blood_fm.config.file_exists(paths.session_file.clone())
+    cleanup_stale_session()
+    if had {
+        std.sys.Stdio.eprintln("BLOOD FM: background radio stopped (session + orphan mpv players cleaned).")
+    } else {
+        std.sys.Stdio.eprintln("BLOOD FM: no session file found; cleaned any orphan blood-fm mpv players/sockets.")
+    }
+    0u8
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("AURORA v0.1.0 - BLOOD FM Radio (Linux terminal internet radio)")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Usage:")
+    std.sys.Stdio.eprintln("  blood_fm                 Launch the TUI player")
+    std.sys.Stdio.eprintln("  blood_fm --api-smoke     Fetch live stations from Radio Browser (prints mirror + first 3 playable)")
+    std.sys.Stdio.eprintln("  blood_fm --stop          Stop background radio playback/session")
+    std.sys.Stdio.eprintln("  blood_fm --export-favorites [file]  Export favorites/settings JSON")
+    std.sys.Stdio.eprintln("  blood_fm --import-favorites <file>  Import favorites/settings from JSON")
+    std.sys.Stdio.eprintln("  blood_fm --version       Print version")
+    std.sys.Stdio.eprintln("  blood_fm --help          Show this help")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("In-app keys:")
+    std.sys.Stdio.eprintln("  j / k or Up/Down   Move selection (stations/countries/languages lists)")
+    std.sys.Stdio.eprintln("  Enter              Play selected station, or open selected country/language")
+    std.sys.Stdio.eprintln("  n                  Next station (move down and play)")
+    std.sys.Stdio.eprintln("  p                  Previous station (move up and play)")
+    std.sys.Stdio.eprintln("  Space              Toggle system mute (matches system volume bar)")
+    std.sys.Stdio.eprintln("  + / -              System volume up/down (5%)")
+    std.sys.Stdio.eprintln("  x                  Stop playback (keeps TUI open)")
+    std.sys.Stdio.eprintln("  q                  Quit TUI and STOP radio (clean shutdown)")
+    std.sys.Stdio.eprintln("  /                  Search stations by name (Esc cancel, Enter apply)")
+    std.sys.Stdio.eprintln("  r                  Play random station from current list")
+    std.sys.Stdio.eprintln("  R                  Retry/reconnect selected station")
+    std.sys.Stdio.eprintln("  f                  Favorite/unfavorite selected station (SQLite + JSON)")
+    std.sys.Stdio.eprintln("  z                  Sleep timer cycle: off -> 15m -> 30m -> 60m -> off")
+    std.sys.Stdio.eprintln("  1                  Favorites tab (playable, SQLite)")
+    std.sys.Stdio.eprintln("  2                  Recent tab (SQLite history)")
+    std.sys.Stdio.eprintln("  3                  Top stations tab (Radio Browser top click)")
+    std.sys.Stdio.eprintln("  4                  Countries browser (Enter opens country stations)")
+    std.sys.Stdio.eprintln("  5                  Languages browser (Enter opens language stations)")
+    std.sys.Stdio.eprintln("  6                  Tags/Genre browser (Enter opens tag stations)")
+    std.sys.Stdio.eprintln("  7                  Search mode")
+    std.sys.Stdio.eprintln("  Tab                Cycle tabs: Top -> Countries -> Languages -> Tags -> Favorites -> Recent")
+    std.sys.Stdio.eprintln("  Esc                Back to station list from Countries/Languages (or cancel search)")
+    std.sys.Stdio.eprintln("  m                  Toggle mini player mode")
+    std.sys.Stdio.eprintln("  ?                  Toggle help overlay")
+    std.sys.Stdio.eprintln("  d                  Toggle station details")
+    std.sys.Stdio.eprintln("  t                  Cycle theme name (persisted)")
+    std.sys.Stdio.eprintln("  g                  Manual sync/refresh")
+    std.sys.Stdio.eprintln("  e                  Cycle EQ preset (flat/voice/bass/treble)")
+    std.sys.Stdio.eprintln("  o                  Toggle recording")
+    std.sys.Stdio.eprintln("  :                  Command mode (refresh|mini|help|theme aurora|theme mono|export)")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Features:")
+    std.sys.Stdio.eprintln("  - Live Radio Browser stations (mirror discovery, fallback, User-Agent set)")
+    std.sys.Stdio.eprintln("  - Real audio via mpv JSON IPC (play/mute/volume/metadata/reconnect)")
+    std.sys.Stdio.eprintln("  - SQLite local storage: favorites, recent, settings, station cache")
+    std.sys.Stdio.eprintln("  - Country/language browsing and name search")
+    std.sys.Stdio.eprintln("  - Spectrum visualizer, station metadata, VU/buffer indicators")
+    std.sys.Stdio.eprintln("  - Sleep timer and background-session stop command")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Files/paths:")
+    std.sys.Stdio.eprintln("  Config dir:  $$XDG_CONFIG_HOME/blood-fm (or ~/.config/blood-fm)")
+    std.sys.Stdio.eprintln("  SQLite DB:   ~/.config/blood-fm/bloodfm.sqlite3")
+    std.sys.Stdio.eprintln("  Cache JSON:  ~/.config/blood-fm/stations-cache.json")
+    std.sys.Stdio.eprintln("  Favorites:   ~/.config/blood-fm/favorites.json")
+    std.sys.Stdio.eprintln("  Session:     ~/.config/blood-fm/session.json")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Notes:")
+    std.sys.Stdio.eprintln("  - Blood FM enforces a single active player: launching again cleans up old blood-fm mpv sessions to prevent double audio.")
+    std.sys.Stdio.eprintln("  - If playback was left behind, use 'blood_fm --stop' to stop it.")
+    std.sys.Stdio.eprintln("  - Offline mode: uses SQLite/JSON cached stations/lists when network fails; auto-refreshes when internet returns.")
+    std.sys.Stdio.eprintln("  - If a station fails, Blood FM logs the error and can reconnect on next play attempt.")
+    std.sys.Stdio.eprintln("  - Volume keys control system volume (PipeWire/wpctl) and keep app volume in sync.")
+}
+
+fn print_version() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("BLOOD FM Aurora v0.1.0 (blood 0.0.28)")
+}
+
+fn run_api_smoke() -> u8 needs { http.Client, std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("BLOOD FM API smoke (Aurora v0.1.0)")
+    std.sys.Stdio.eprintln("User-Agent: ${blood_fm.radio_browser.USER_AGENT}")
+    let result = blood_fm.radio_browser.fetch_top(200u64)
+    if !result.ok {
+        std.sys.Stdio.eprintln("API smoke failed: ${result.error}")
+        return 1u8
+    }
+    let valid = 0u64
+    for st in result.stations {
+        if blood_fm.radio_browser.is_playable(st.clone()) { valid = valid + 1u64 }
+    }
+    std.sys.Stdio.eprintln("mirror: ${result.base}")
+    std.sys.Stdio.eprintln("stations: ${result.stations.len()} (playable url_resolved/url: $valid)")
+    if valid < 10u64 {
+        std.sys.Stdio.eprintln("expected at least 10 playable stations")
+        return 1u8
+    }
+    let shown = 0u64
+    for st in result.stations {
+        if shown >= 3u64 { break }
+        if blood_fm.radio_browser.is_playable(st.clone()) {
+            let name = blood_fm.radio_browser.display_name(st.clone())
+            let url = blood_fm.radio_browser.stream_url(st)
+            std.sys.Stdio.eprintln("${shown + 1u64}. $name :: $url")
+            shown = shown + 1u64
+        }
+    }
+    0u8
+}
+
+fn clock_pair() -> (str, str) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let local = try { std.time.local(wall)? } catch { _ => std.time.utc(wall) }
+    let utc = std.time.utc(wall)
+    let l = blood_fm.tui.render.fmt_clock(local.time.hour.to_u64(), local.time.minute.to_u64(), local.time.second.to_u64())
+    let u = blood_fm.tui.render.fmt_clock(utc.time.hour.to_u64(), utc.time.minute.to_u64(), utc.time.second.to_u64())
+    (l, u)
+}
+
+fn refresh_telemetry(mut a: blood_fm.app.App) needs { std.sys.Clock, std.sys.HostTelemetry, std.sys.Process } {
+    let snap = std.sys.HostTelemetry.sample()
+    let cpus = if snap.logical_cpus == 0u32 { 1u64 } else { snap.logical_cpus.to_u64() }
+    let total = snap.cpu_total_ticks
+    let proc_ns = snap.proc_cpu_ns
+    let cpu_pct = if a.cpu_last_total > 0u64 && total > a.cpu_last_total {
+        let dt_total = total - a.cpu_last_total
+        let dt_proc = if proc_ns >= a.cpu_last_proc { proc_ns - a.cpu_last_proc } else { 0u64 }
+        // approx: proc ns over wall interval mapped to cpu ticks is platform-specific;
+        // fall back to simple bounded value derived from proc cpu ns delta.
+        let pct = (dt_proc / 10_000_000u64) / cpus
+        if pct > 100u64 { 100u64 } else { pct }
+    } else { 0u64 }
+    a.cpu_last_total = total
+    a.cpu_last_proc = proc_ns
+    a.cpu_pct = "$cpu_pct".clone()
+    a.mem_pct = if snap.mem_pressure_high { "hi".clone() } else { "ok".clone() }
+    let (l,u) = clock_pair()
+    a.local_clock = l
+    a.utc_clock = u
+    let (vp, vm, vok) = read_sys_volume()
+    if vok {
+        a.sys_volume_pct = vp
+        a.sys_muted = vm
+        a.muted = vm
+    }
+}
+
+fn apply_audio_updates(mut a: blood_fm.app.App, updates: Vec<blood_fm.audio.Update>, now_ms: u64) {
+    for up in updates {
+        match up {
+            .State { state } => {
+                if state == blood_fm.audio.PlaybackState.Error && a.pending_reconnect_url.len() == 0u64 && a.last_station_name.len() > 0u64 {
+                    // reconnect handled by caller when we see error after play
+                }
+            },
+            .Metadata { title } => { a.now_title = blood_fm.tui.render.sanitize(title); a.notice = "ICY updated".clone(); blood_fm.app.log_ts(mut a, now_ms, "ICY updated".clone()) },
+            .MediaTitle { title } => { if a.now_title.len() == 0u64 { a.now_title = blood_fm.tui.render.sanitize(title) } },
+            .Codec { codec } => { a.codec = codec.clone() },
+            .Params { samplerate, channels } => { a.samplerate = samplerate; a.channels = channels.clone() },
+            .Bitrate { bps } => { a.bitrate_bps = bps },
+            .Buffer { health } => { a.buffer_health = health },
+            .Notice { message } => { blood_fm.app.log_ts(mut a, now_ms, message.clone()); a.notice = message.clone() },
+            .Error { message } => { blood_fm.app.log_ts(mut a, now_ms, message.clone()); a.notice = message.clone() },
+        }
+    }
+}
+
+fn play_selected(mut a: blood_fm.app.App, mut engine: blood_fm.audio.AudioEngine, now_ms: u64) needs { std.sys.Process, std.os.Libc, http.Client, std.sys.Fs, std.sys.Env } {
+    let sel = blood_fm.app.selected_station(a)
+    match sel {
+        .Some(st) => {
+            let url = blood_fm.radio_browser.stream_url(st.clone())
+            if !blood_fm.radio_browser.is_playable(st.clone()) {
+                a.notice = "Selected station has no playable URL".clone()
+                blood_fm.app.log_ts(mut a, now_ms, "No playable URL".clone())
+                return
+            }
+            blood_fm.app.set_now_playing_station(mut a, st.clone())
+            let wall = wall_ms_now()
+            let ts = fmt_wall_ts(wall)
+            let hname = a.last_station_name.clone()
+            let hcountry = st.country.clone()
+            let hline = if ts.len() > 0u64 {
+                if hcountry.len() > 0u64 { "[$ts] $hname ($hcountry)".clone() } else { "[$ts] $hname".clone() }
+            } else {
+                hname.clone()
+            }
+            blood_fm.app.remember_history(mut a, hline)
+            blood_fm.app.clear_reconnect(mut a)
+            blood_fm.audio.play(mut engine, url.clone(), now_ms, false)
+            a.notice = "Connecting: ${a.last_station_name}".clone()
+            blood_fm.app.log_ts(mut a, now_ms, "Connecting to ${a.last_station_name} ($url)".clone())
+            // report click best-effort
+            let _clicked = blood_fm.radio_browser.report_click(st.uuid.clone())
+            // session pid is saved after mpv spawns (see main loop) to avoid pid=0
+            if engine.child_pid > 0u32 {
+                save_session(engine.child_pid, engine.socket_path.clone(), a.last_station_name.clone(), url.clone())
+            } else {
+                save_session(0u32, engine.socket_path.clone(), a.last_station_name.clone(), url.clone())
+            }
+            let dbp = blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir)
+            let _ = blood_fm.db.init(dbp.clone())
+            let _ = blood_fm.db.add_recent(dbp.clone(), st.clone(), wall)
+            let _ = blood_fm.db.save_last_station(dbp, st.uuid.clone(), url.clone(), a.last_station_name.clone())
+        },
+        .None => {
+            a.notice = "No station selected".clone()
+        },
+    }
+}
+
+fn stop_play(mut a: blood_fm.app.App, mut engine: blood_fm.audio.AudioEngine, now_ms: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    blood_fm.audio.stop_playback(mut engine)
+    blood_fm.app.clear_reconnect(mut a)
+    a.notice = "Stopped (x). Press q to quit app; --stop kills background session.".clone()
+    blood_fm.app.log_ts(mut a, now_ms, "Playback stopped".clone())
+    // keep session file so --stop can still terminate the mpv process if needed
+}
+
+fn do_search(mut a: blood_fm.app.App, query: str, now_ms: u64) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    a.notice = "Searching Radio Browser...".clone()
+    blood_fm.app.log_ts(mut a, now_ms, "Search: $query".clone())
+    let result = blood_fm.radio_browser.fetch_search(query.clone(), 100u64)
+    if result.ok {
+        a.offline = false
+        blood_fm.app.set_stations(mut a, result.stations.clone(), "Search results for '$query'".clone())
+        a.tab = blood_fm.app.Tab.Search
+        let payload = std.json.encode<Vec<blood_fm.radio_browser.Station>>(result.stations)
+        let _ = blood_fm.db.cache_stations(blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir), "search:${std.text.lower(query.clone())}".clone(), payload, now_ms)
+        blood_fm.app.log_ts(mut a, now_ms, "Search returned ${a.stations.len()} stations".clone())
+    } else {
+        let cached = blood_fm.db.load_cached_stations(blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir), "search:${std.text.lower(query.clone())}".clone())
+        let parsed = blood_fm.radio_browser.parse_stations(cached)
+        if parsed.len() > 0u64 {
+            a.offline = true
+            blood_fm.app.set_stations(mut a, parsed, "Offline: cached search '$query'".clone())
+            a.tab = blood_fm.app.Tab.Search
+        } else {
+            a.notice = "Search failed (offline/no cache): ${result.error}".clone()
+            a.offline = true
+            blood_fm.app.log_ts(mut a, now_ms, "Search failed: ${result.error}".clone())
+        }
+    }
+}
+
+fn load_top(mut a: blood_fm.app.App, now_ms: u64) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let paths = blood_fm.config.resolve_paths()
+    let db = blood_fm.db.db_path(paths.config_dir.clone())
+    let _ = blood_fm.db.init(db.clone())
+    let db_cached = blood_fm.db.load_cached_stations(db.clone(), "top".clone())
+    if db_cached.len() > 2u64 {
+        let parsed = blood_fm.radio_browser.parse_stations(db_cached)
+        if parsed.len() > 0u64 {
+            blood_fm.app.set_stations(mut a, parsed, "Loaded cached stations (refreshing...)".clone())
+        }
+    } else {
+        let cached = blood_fm.config.load_cache(paths.cache_file.clone())
+        if cached.len() > 0u64 {
+            blood_fm.app.set_stations(mut a, cached, "Loaded cached stations (refreshing...)".clone())
+        }
+    }
+    let result = blood_fm.radio_browser.fetch_top(200u64)
+    if result.ok {
+        a.stations = result.stations.clone()
+        a.selected = 0u64
+        a.scroll = 0u64
+        a.offline = false
+        a.notice = "Top stations loaded (${a.stations.len()}) from ${result.base}".clone()
+        let payload = std.json.encode<Vec<blood_fm.radio_browser.Station>>(result.stations.clone())
+        let _ = blood_fm.db.cache_stations(db.clone(), "top".clone(), payload, now_ms)
+        let _ = blood_fm.config.save_cache(paths.cache_file.clone(), result.stations)
+        blood_fm.app.log_ts(mut a, now_ms, "Loaded ${a.stations.len()} stations".clone())
+    } else {
+        a.offline = true
+        if a.stations.len() == 0u64 {
+            a.notice = "Offline/no cache: ${result.error}".clone()
+        } else {
+            a.notice = "Offline: using cached stations (${a.stations.len()})".clone()
+        }
+        blood_fm.app.log_ts(mut a, now_ms, "Station refresh failed: ${result.error}".clone())
+    }
+    let favs = blood_fm.db.load_favorites(db.clone())
+    if favs.len() > 0u64 {
+        a.favorites = favs
+    } else {
+        a.favorites = blood_fm.config.load_favorites(paths.favorites_file)
+    }
+}
+
+
+fn browse_mode_name(m: blood_fm.app.BrowseMode) -> str {
+    match m {
+        blood_fm.app.BrowseMode.Stations => "stations".clone(),
+        blood_fm.app.BrowseMode.Countries => "countries".clone(),
+        blood_fm.app.BrowseMode.Languages => "languages".clone(),
+        blood_fm.app.BrowseMode.Tags => "tags".clone(),
+    }
+}
+
+fn draw(mut host: terminal.Host, a: blood_fm.app.App, cols: u32, rows: u32, state: blood_fm.audio.PlaybackState) needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    let notice0 = if a.command_mode { ":${a.command_text}".clone() } else { a.notice.clone() }
+    let input = blood_fm.tui.render.FrameInput {
+        cols: cols,
+        rows: rows,
+        state: state,
+        muted: a.muted,
+        volume: a.volume,
+        sys_volume_pct: a.sys_volume_pct,
+        sys_muted: a.sys_muted,
+        buffer_health: a.buffer_health,
+        sleep_after_min: a.sleep_after_min,
+        station_name: a.last_station_name.clone(),
+        station_host: a.last_station_host.clone(),
+        station_meta: a.last_station_meta.clone(),
+        now_title: a.now_title.clone(),
+        now_artist: a.now_artist.clone(),
+        codec: a.codec.clone(),
+        bitrate_bps: a.bitrate_bps,
+        samplerate: a.samplerate,
+        channels: a.channels.clone(),
+        reconnect_count: a.reconnect_count,
+        selected: a.selected,
+        scroll: a.scroll,
+        tab: blood_fm.app.current_tab_name(a.tab),
+        browse_mode: browse_mode_name(a.browse_mode),
+        browse_selected: a.browse_selected,
+        browse_scroll: a.browse_scroll,
+        search_mode: a.search_mode,
+        search_query: a.search_query.clone(),
+        filter_text: a.filter_text.clone(),
+        local_clock: a.local_clock.clone(),
+        utc_clock: a.utc_clock.clone(),
+        cpu_pct: a.cpu_pct.clone(),
+        mem_pct: a.mem_pct.clone(),
+        notice: notice0,
+        offline: a.offline,
+    }
+    let frame0 = if a.mini_mode || blood_fm.tui.layout.is_mini(cols, rows) {
+        blood_fm.tui.render.render_mini(input, a.viz)
+    } else {
+        blood_fm.tui.render.render(input, a.stations, a.favorites, a.countries, a.languages, a.tags, a.viz, a.history, a.logs)
+    }
+    let frame = if a.show_help { blood_fm.tui.render.compose_with_help(frame0, cols, rows) } else { frame0 }
+    let bytes = std.bytes.of_str(frame)
+    let _ = host.write(bytes.view_of())
+}
+
+fn clamp_index_i(n: u64) -> u64 { if n == 0u64 { 0u64 } else { n - 1u64 } }
+
+fn load_countries(mut a: blood_fm.app.App, now_ms: u64) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    a.notice = "Loading countries...".clone()
+    let paths = blood_fm.config.resolve_paths()
+    let db = blood_fm.db.db_path(paths.config_dir.clone())
+    let _ = blood_fm.db.init(db.clone())
+    let items = blood_fm.radio_browser.fetch_countries()
+    if items.len() > 0u64 {
+        a.countries = items
+        let payload = namecounts_to_json(a.countries.clone())
+        let _ = blood_fm.db.cache_text(db, "countries".clone(), payload, now_ms)
+        a.offline = false
+        a.notice = "Countries loaded: ${a.countries.len()} (Enter to open)".clone()
+    } else {
+        let cached = blood_fm.db.load_cached_text(db, "countries".clone())
+        let parsed = blood_fm.radio_browser.parse_name_counts(cached)
+        if parsed.len() > 0u64 {
+            a.countries = parsed
+            a.offline = true
+            a.notice = "Offline: showing cached countries (${a.countries.len()})".clone()
+        } else {
+            a.notice = "Countries unavailable (offline, no cache)".clone()
+            a.offline = true
+        }
+    }
+    a.browse_mode = blood_fm.app.BrowseMode.Countries
+    a.tab = blood_fm.app.Tab.Countries
+    a.browse_selected = 0u64
+    a.browse_scroll = 0u64
+    blood_fm.app.log_ts(mut a, now_ms, a.notice.clone())
+}
+
+fn load_languages(mut a: blood_fm.app.App, now_ms: u64) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    a.notice = "Loading languages...".clone()
+    let paths = blood_fm.config.resolve_paths()
+    let db = blood_fm.db.db_path(paths.config_dir.clone())
+    let _ = blood_fm.db.init(db.clone())
+    let items = blood_fm.radio_browser.fetch_languages()
+    if items.len() > 0u64 {
+        a.languages = items
+        let payload = namecounts_to_json(a.languages.clone())
+        let _ = blood_fm.db.cache_text(db, "languages".clone(), payload, now_ms)
+        a.offline = false
+        a.notice = "Languages loaded: ${a.languages.len()} (Enter to open)".clone()
+    } else {
+        let cached = blood_fm.db.load_cached_text(db, "languages".clone())
+        let parsed = blood_fm.radio_browser.parse_name_counts(cached)
+        if parsed.len() > 0u64 { a.languages = parsed; a.offline = true; a.notice = "Offline: showing cached languages (${a.languages.len()})".clone() }
+        else { a.notice = "Languages unavailable (offline, no cache)".clone(); a.offline = true }
+    }
+    a.browse_mode = blood_fm.app.BrowseMode.Languages
+    a.tab = blood_fm.app.Tab.Languages
+    a.browse_selected = 0u64
+    a.browse_scroll = 0u64
+    blood_fm.app.log_ts(mut a, now_ms, a.notice.clone())
+}
+
+fn load_tags(mut a: blood_fm.app.App, now_ms: u64) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    a.notice = "Loading tags...".clone()
+    let paths = blood_fm.config.resolve_paths()
+    let db = blood_fm.db.db_path(paths.config_dir.clone())
+    let _ = blood_fm.db.init(db.clone())
+    let items = blood_fm.radio_browser.fetch_tags()
+    if items.len() > 0u64 {
+        a.tags = items
+        let payload = namecounts_to_json(a.tags.clone())
+        let _ = blood_fm.db.cache_text(db, "tags".clone(), payload, now_ms)
+        a.offline = false
+        a.notice = "Tags loaded: ${a.tags.len()} (Enter to open)".clone()
+    } else {
+        let cached = blood_fm.db.load_cached_text(db, "tags".clone())
+        let parsed = blood_fm.radio_browser.parse_name_counts(cached)
+        if parsed.len() > 0u64 { a.tags = parsed; a.offline = true; a.notice = "Offline: showing cached tags (${a.tags.len()})".clone() }
+        else { a.notice = "Tags unavailable (offline, no cache)".clone(); a.offline = true }
+    }
+    a.browse_mode = blood_fm.app.BrowseMode.Tags
+    a.tab = blood_fm.app.Tab.Tags
+    a.browse_selected = 0u64
+    a.browse_scroll = 0u64
+    blood_fm.app.log_ts(mut a, now_ms, a.notice.clone())
+}
+
+fn open_selected_browse(mut a: blood_fm.app.App, now_ms: u64) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if a.browse_mode == blood_fm.app.BrowseMode.Countries {
+        let n = a.countries.len()
+        if n == 0u64 { return }
+        let idx = blood_fm.tui.layout.clamp_index(a.browse_selected, n)
+        let name = a.countries[idx].name.clone()
+        a.notice = "Loading country: $name".clone()
+        let r = blood_fm.radio_browser.fetch_by_country(name.clone(), 200u64)
+        if r.ok {
+            a.stations = r.stations
+            a.selected = 0u64
+            a.scroll = 0u64
+            a.browse_mode = blood_fm.app.BrowseMode.Stations
+            a.notice = "Country: $name (${a.stations.len()} stations)".clone()
+            a.offline = false
+            let payload = std.json.encode<Vec<blood_fm.radio_browser.Station>>(a.stations.clone())
+            let _ = blood_fm.db.cache_stations(blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir), "country:$name".clone(), payload, now_ms)
+            blood_fm.app.log_ts(mut a, now_ms, "Loaded country $name".clone())
+        } else {
+            let cached = blood_fm.db.load_cached_stations(blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir), "country:$name".clone())
+            let parsed = blood_fm.radio_browser.parse_stations(cached)
+            if parsed.len() > 0u64 { a.stations = parsed; a.selected=0u64; a.scroll=0u64; a.browse_mode=blood_fm.app.BrowseMode.Stations; a.offline=true; a.notice="Offline: cached country $name (${a.stations.len()})".clone() }
+            else { a.notice = "Country load failed: ${r.error}".clone(); a.offline=true }
+        }
+    } else if a.browse_mode == blood_fm.app.BrowseMode.Languages {
+        let n = a.languages.len()
+        if n == 0u64 { return }
+        let idx = blood_fm.tui.layout.clamp_index(a.browse_selected, n)
+        let name = a.languages[idx].name.clone()
+        a.notice = "Loading language: $name".clone()
+        let r = blood_fm.radio_browser.fetch_by_language(name.clone(), 200u64)
+        if r.ok {
+            a.stations = r.stations
+            a.selected = 0u64
+            a.scroll = 0u64
+            a.browse_mode = blood_fm.app.BrowseMode.Stations
+            a.notice = "Language: $name (${a.stations.len()} stations)".clone()
+            a.offline = false
+            let payload = std.json.encode<Vec<blood_fm.radio_browser.Station>>(a.stations.clone())
+            let _ = blood_fm.db.cache_stations(blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir), "language:$name".clone(), payload, now_ms)
+            blood_fm.app.log_ts(mut a, now_ms, "Loaded language $name".clone())
+        } else {
+            let cached = blood_fm.db.load_cached_stations(blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir), "language:$name".clone())
+            let parsed = blood_fm.radio_browser.parse_stations(cached)
+            if parsed.len() > 0u64 { a.stations = parsed; a.selected=0u64; a.scroll=0u64; a.browse_mode=blood_fm.app.BrowseMode.Stations; a.offline=true; a.notice="Offline: cached language $name (${a.stations.len()})".clone() }
+            else { a.notice = "Language load failed: ${r.error}".clone(); a.offline=true }
+        }
+    } else if a.browse_mode == blood_fm.app.BrowseMode.Tags {
+        let n = a.tags.len()
+        if n == 0u64 { return }
+        let idx = blood_fm.tui.layout.clamp_index(a.browse_selected, n)
+        let name = a.tags[idx].name.clone()
+        a.notice = "Loading tag: $name".clone()
+        let r = blood_fm.radio_browser.fetch_by_tag(name.clone(), 200u64)
+        if r.ok {
+            a.stations = r.stations
+            a.selected = 0u64
+            a.scroll = 0u64
+            a.browse_mode = blood_fm.app.BrowseMode.Stations
+            a.notice = "Tag: $name (${a.stations.len()} stations)".clone()
+            a.offline = false
+            let payload = std.json.encode<Vec<blood_fm.radio_browser.Station>>(a.stations.clone())
+            let _ = blood_fm.db.cache_stations(blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir), "tag:$name".clone(), payload, now_ms)
+            blood_fm.app.log_ts(mut a, now_ms, "Loaded tag $name".clone())
+        } else {
+            let cached = blood_fm.db.load_cached_stations(blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir), "tag:$name".clone())
+            let parsed = blood_fm.radio_browser.parse_stations(cached)
+            if parsed.len() > 0u64 { a.stations = parsed; a.selected=0u64; a.scroll=0u64; a.browse_mode=blood_fm.app.BrowseMode.Stations; a.offline=true; a.notice="Offline: cached tag $name (${a.stations.len()})".clone() }
+            else { a.notice = "Tag load failed: ${r.error}".clone(); a.offline=true }
+        }
+    }
+}
+
+fn move_browse_selection(mut a: blood_fm.app.App, delta: i64, list_rows: u64) {
+    let n = if a.browse_mode == blood_fm.app.BrowseMode.Countries { a.countries.len() } else if a.browse_mode == blood_fm.app.BrowseMode.Languages { a.languages.len() } else { a.tags.len() }
+    if n == 0u64 { return }
+    let cur = a.browse_selected.to_i64()
+    let next0 = cur + delta
+    let next1 = if next0 < 0i64 { 0i64 } else { next0 }
+    let max = (n - 1u64).to_i64()
+    let next2 = if next1 > max { max } else { next1 }
+    a.browse_selected = next2.to_u64()
+    a.browse_scroll = blood_fm.tui.layout.scroll_for(a.browse_selected, a.browse_scroll, list_rows, n)
+}
+
+fn handle_key_byte(mut a: blood_fm.app.App, mut engine: blood_fm.audio.AudioEngine, b: u8, now_ms: u64, list_rows: u64) needs { std.sys.Process, std.os.Libc, http.Client, std.sys.Fs, std.sys.Env } {
+    if a.search_mode {
+        if b == 27u8 { // Esc
+            a.search_mode = false
+            a.search_query = "".clone()
+            a.notice = "Search cancelled".clone()
+            return
+        }
+        if b == 13u8 || b == 10u8 {
+            a.search_mode = false
+            let q = a.search_query.clone()
+            if q.len() > 0u64 {
+                do_search(mut a, q, now_ms)
+            }
+            return
+        }
+        if b == 127u8 || b == 8u8 {
+            let q = a.search_query.clone()
+            if q.len() > 0u64 {
+                // remove last byte (ASCII sufficient for search)
+                a.search_query = q[0..q.len()-1u64].clone()
+            }
+            return
+        }
+        if b >= 32u8 && b < 127u8 {
+            let out = std.text.Builder.with_capacity(a.search_query.len() + 1u64)
+            out.push_str(a.search_query.clone())
+            out.push_byte(b)
+            a.search_query = out.finish()
+            return
+        }
+        return
+    }
+
+    if a.show_help {
+        if b == 27u8 || b == 63u8 { a.show_help = false; return }
+        if b == 113u8 { persist_settings(a); a.should_quit = true; return }
+        return
+    }
+
+    if a.command_mode {
+        if b == 27u8 { a.command_mode = false; a.command_text = "".clone(); a.notice = "Command cancelled".clone(); return }
+        if b == 13u8 || b == 10u8 {
+            let cmd = std.text.lower(std.text.trim(a.command_text.clone()))
+            a.command_mode = false
+            a.command_text = "".clone()
+            if cmd == "refresh" || cmd == "sync" { load_top(mut a, now_ms); a.last_sync_ms = now_ms; a.notice="Synced top stations".clone() }
+            else if cmd == "mini" { a.mini_mode = !a.mini_mode }
+            else if cmd == "help" { a.show_help = true }
+            else if cmd == "theme mono" { a.theme_name = "mono".clone(); a.notice="Theme: mono (saved)".clone() }
+            else if cmd == "theme aurora" { a.theme_name = "aurora".clone(); a.notice="Theme: aurora (saved)".clone() }
+            else if cmd == "export" { let paths=blood_fm.config.resolve_paths(); let db=blood_fm.db.db_path(paths.config_dir.clone()); let _=blood_fm.db.init(db.clone()); let ok=blood_fm.db.export_to_file(db, paths.export_file.clone(), now_ms); a.notice=if ok { "Exported favorites/settings".clone() } else { "Export failed".clone() } }
+            else { a.notice = "Unknown command: $cmd".clone() }
+            return
+        }
+        if b == 127u8 || b == 8u8 {
+            let q = a.command_text.clone()
+            if q.len() > 0u64 { a.command_text = q[0..q.len()-1u64].clone() }
+            return
+        }
+        if b >= 32u8 && b < 127u8 { let out=std.text.Builder.with_capacity(a.command_text.len()+1u64); out.push_str(a.command_text.clone()); out.push_byte(b); a.command_text=out.finish(); return }
+        return
+    }
+
+    match b {
+        27u8 => {
+            if a.browse_mode != blood_fm.app.BrowseMode.Stations {
+                a.browse_mode = blood_fm.app.BrowseMode.Stations
+                a.tab = blood_fm.app.Tab.Top
+                a.notice = "Back to station list".clone()
+            }
+        },
+        113u8 => { persist_settings(a); a.should_quit = true },
+        63u8 => { a.show_help = !a.show_help },
+        109u8 => { a.mini_mode = !a.mini_mode; a.notice = if a.mini_mode { "Mini player mode".clone() } else { "Full mode".clone() }; blood_fm.app.log_ts(mut a, now_ms, a.notice.clone()) },
+        58u8 => { a.command_mode = true; a.command_text = "".clone(); a.notice = "Command: refresh|mini|help|theme aurora|theme mono|export".clone() },
+        100u8 => {
+            a.show_details = !a.show_details
+            if a.show_details {
+                match blood_fm.app.selected_station(a) {
+                    .Some(st) => {
+                        let dline = "DETAILS: ${blood_fm.radio_browser.display_name(st.clone())} | ${st.country} ${st.language} | ${st.codec} ${st.bitrate}kbps | votes ${st.votes} clicks ${st.clickcount} | ${blood_fm.radio_browser.station_host(st.clone())}".clone()
+                        a.notice = dline.clone()
+                        blood_fm.app.log_ts(mut a, now_ms, dline)
+                    },
+                    .None => { a.notice = "Details: no station selected".clone() },
+                }
+            } else { a.notice = "Details off".clone() }
+        },
+        116u8 => {
+            if a.theme_name == "aurora" { a.theme_name = "mono".clone() } else { a.theme_name = "aurora".clone() }
+            a.notice = "Theme: ${a.theme_name}".clone()
+        },
+        103u8 => { load_top(mut a, now_ms); a.last_sync_ms = now_ms; a.notice = "Manual sync: top stations refreshed".clone() },
+        101u8 => {
+            if a.eq_name == "flat" { a.eq_name = "voice".clone(); blood_fm.audio.set_eq_preset(mut engine, blood_fm.audio.EqPreset.Voice) }
+            else if a.eq_name == "voice" { a.eq_name = "bass".clone(); blood_fm.audio.set_eq_preset(mut engine, blood_fm.audio.EqPreset.Bass) }
+            else if a.eq_name == "bass" { a.eq_name = "treble".clone(); blood_fm.audio.set_eq_preset(mut engine, blood_fm.audio.EqPreset.Treble) }
+            else { a.eq_name = "flat".clone(); blood_fm.audio.set_eq_preset(mut engine, blood_fm.audio.EqPreset.Flat) }
+            a.notice = "EQ: ${a.eq_name}".clone()
+        },
+        111u8 => {
+            let rec = blood_fm.audio.toggle_recording(mut engine)
+            a.recording = rec
+            a.notice = if rec { "Recording started".clone() } else { "Recording stopped".clone() }
+        },
+        106u8 => { if a.browse_mode == blood_fm.app.BrowseMode.Stations { blood_fm.app.move_selection(mut a, 1i64, list_rows) } else { move_browse_selection(mut a, 1i64, list_rows) } },
+        107u8 => { if a.browse_mode == blood_fm.app.BrowseMode.Stations { blood_fm.app.move_selection(mut a, -1i64, list_rows) } else { move_browse_selection(mut a, -1i64, list_rows) } },
+        13u8 | 10u8 => {
+            if a.browse_mode == blood_fm.app.BrowseMode.Stations { play_selected(mut a, mut engine, now_ms) }
+            else { open_selected_browse(mut a, now_ms) }
+        },
+        9u8 => {
+            // Tab cycles: Top -> Countries -> Languages -> Tags -> Favorites -> Recent -> Top
+            if a.tab == blood_fm.app.Tab.Top { load_countries(mut a, now_ms) }
+            else if a.tab == blood_fm.app.Tab.Countries { load_languages(mut a, now_ms) }
+            else if a.tab == blood_fm.app.Tab.Languages { load_tags(mut a, now_ms) }
+            else if a.tab == blood_fm.app.Tab.Tags { a.tab = blood_fm.app.Tab.Favorites; a.browse_mode = blood_fm.app.BrowseMode.Stations; a.stations = a.favorites.clone(); a.selected = 0u64; a.scroll = 0u64; a.notice = "Favorites".clone() }
+            else if a.tab == blood_fm.app.Tab.Favorites { a.tab = blood_fm.app.Tab.Recent; a.browse_mode = blood_fm.app.BrowseMode.Stations; a.stations = blood_fm.db.load_recent(blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir)); a.selected=0u64; a.scroll=0u64; a.notice="Recent".clone() }
+            else { a.tab = blood_fm.app.Tab.Top; a.browse_mode = blood_fm.app.BrowseMode.Stations; load_top(mut a, now_ms) }
+        },
+        32u8 => {
+            toggle_sys_mute()
+            let (vp, vm, vok) = read_sys_volume()
+            if vok { a.sys_volume_pct = vp; a.sys_muted = vm; a.muted = vm; a.notice = if a.muted { "System muted".clone() } else { "System unmuted".clone() } }
+            else { a.notice = "Mute control unavailable (install wpctl or pactl)".clone() }
+            blood_fm.app.log_ts(mut a, now_ms, a.notice.clone())
+        },
+        120u8 => { stop_play(mut a, mut engine, now_ms) },
+        122u8 => {
+            a.sleep_after_min = if a.sleep_after_min == 0u64 { 15u64 } else if a.sleep_after_min == 15u64 { 30u64 } else if a.sleep_after_min == 30u64 { 60u64 } else { 0u64 }
+            a.sleep_deadline_ms = if a.sleep_after_min == 0u64 { 0u64 } else { now_ms + a.sleep_after_min * 60u64 * 1000u64 }
+            a.notice = if a.sleep_after_min == 0u64 { "Sleep timer off".clone() } else { "Sleep timer: ${a.sleep_after_min} min".clone() }
+            blood_fm.app.log_ts(mut a, now_ms, a.notice.clone())
+        },
+        114u8 => {
+            if a.browse_mode == blood_fm.app.BrowseMode.Stations {
+                let pick = blood_fm.app.pick_random_index(a, std.perf.now_ns())
+                match pick {
+                    .Some(idx) => { a.selected = idx; blood_fm.app.clamp_selection(mut a, list_rows); play_selected(mut a, mut engine, now_ms) },
+                    .None => { a.notice = "No stations to randomize".clone() },
+                }
+            }
+        },
+        82u8 => { play_selected(mut a, mut engine, now_ms); a.notice = "Retry/reconnect current station".clone() },
+        110u8 => { if a.browse_mode == blood_fm.app.BrowseMode.Stations { blood_fm.app.move_selection(mut a, 1i64, list_rows); play_selected(mut a, mut engine, now_ms) } },
+        112u8 => { if a.browse_mode == blood_fm.app.BrowseMode.Stations { blood_fm.app.move_selection(mut a, -1i64, list_rows); play_selected(mut a, mut engine, now_ms) } },
+        43u8 | 61u8 => {
+            set_sys_volume_delta(5i64)
+            let (vp, vm, vok) = read_sys_volume()
+            if vok { a.sys_volume_pct = vp; a.sys_muted = vm; a.muted = vm; a.volume = if vp > 100u64 { 100u64 } else { vp }; blood_fm.audio.set_volume(mut engine, a.volume); a.notice = "System volume ${a.sys_volume_pct}%".clone() }
+            else { a.notice = "Volume control unavailable (install wpctl or pactl)".clone() }
+        },
+        45u8 | 95u8 => {
+            set_sys_volume_delta(-5i64)
+            let (vp, vm, vok) = read_sys_volume()
+            if vok { a.sys_volume_pct = vp; a.sys_muted = vm; a.muted = vm; a.volume = if vp > 100u64 { 100u64 } else { vp }; blood_fm.audio.set_volume(mut engine, a.volume); a.notice = "System volume ${a.sys_volume_pct}%".clone() }
+            else { a.notice = "Volume control unavailable (install wpctl or pactl)".clone() }
+        },
+        47u8 => {
+            a.search_mode = true
+            a.search_query = "".clone()
+            a.notice = "Type search query, Enter to apply, Esc to cancel".clone()
+        },
+        102u8 => {
+            let sel = blood_fm.app.selected_station(a)
+            blood_fm.app.toggle_favorite(mut a)
+            let paths = blood_fm.config.resolve_paths()
+            let _ = blood_fm.config.save_favorites(paths.favorites_file, a.favorites.clone())
+            let db = blood_fm.db.db_path(paths.config_dir.clone())
+            let _ = blood_fm.db.init(db.clone())
+            match sel {
+                .Some(st) => {
+                    if blood_fm.radio_browser.is_favorite(a.favorites, st.uuid.clone()) {
+                        let _ = blood_fm.db.upsert_favorite(db, st, now_ms)
+                    } else {
+                        let _ = blood_fm.db.remove_favorite(db, st.uuid.clone())
+                    }
+                },
+                .None => {},
+            }
+        },
+        49u8 => { a.tab = blood_fm.app.Tab.Favorites; a.browse_mode = blood_fm.app.BrowseMode.Stations; a.stations = a.favorites.clone(); a.selected = 0u64; a.scroll = 0u64; a.notice = "Favorites".clone() },
+        50u8 => { a.tab = blood_fm.app.Tab.Recent; a.browse_mode = blood_fm.app.BrowseMode.Stations; a.stations = blood_fm.db.load_recent(blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir)); a.selected=0u64; a.scroll=0u64; a.notice="Recent (from SQLite)".clone() },
+        51u8 => { a.tab = blood_fm.app.Tab.Top; a.browse_mode = blood_fm.app.BrowseMode.Stations; load_top(mut a, now_ms) },
+        52u8 => { load_countries(mut a, now_ms) },
+        53u8 => { load_languages(mut a, now_ms) },
+        54u8 => { load_tags(mut a, now_ms) },
+        55u8 => { a.tab = blood_fm.app.Tab.Search; a.search_mode = true; a.search_query = "".clone(); a.notice = "Search mode: type name, Enter to apply".clone() },
+        _ => {},
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.HostTelemetry } {
+    let args = std.os.args()
+    if has_arg(args.clone(), "--help".clone()) || has_arg(args.clone(), "-h".clone()) {
+        print_help()
+        return 0u8
+    }
+    if has_arg(args.clone(), "--version".clone()) {
+        print_version()
+        return 0u8
+    }
+    if has_arg(args.clone(), "--api-smoke".clone()) {
+        provide { http.Client.Host, tls.Unaudited } {
+            return run_api_smoke()
+        }
+    }
+    if has_arg(args.clone(), "--stop".clone()) {
+        provide { std.os.Libc } {
+            return stop_background_session()
+        }
+    }
+    if has_arg(args.clone(), "--export-favorites".clone()) {
+        let out_path = arg_value(args.clone(), "--export-favorites".clone())
+        let paths = blood_fm.config.resolve_paths()
+        let db = blood_fm.db.db_path(paths.config_dir.clone())
+        let _ = blood_fm.db.init(db.clone())
+        if out_path.len() > 0u64 {
+            let ok = blood_fm.db.export_to_file(db, out_path.clone(), ms_now())
+            if ok { std.sys.Stdio.eprintln("Exported: $out_path") } else { std.sys.Stdio.eprintln("Export failed") ; return 1u8 }
+        } else {
+            std.sys.Stdio.eprintln(blood_fm.db.export_favorites_settings_json(db, ms_now()))
+        }
+        return 0u8
+    }
+    if has_arg(args.clone(), "--import-favorites".clone()) {
+        let in_path = arg_value(args.clone(), "--import-favorites".clone())
+        if in_path.len() == 0u64 { std.sys.Stdio.eprintln("Usage: blood_fm --import-favorites <file.json>"); return 2u8 }
+        let paths = blood_fm.config.resolve_paths()
+        let db = blood_fm.db.db_path(paths.config_dir.clone())
+        let _ = blood_fm.db.init(db.clone())
+        let n = blood_fm.db.import_favorites_from_file(db, in_path.clone(), ms_now())
+        std.sys.Stdio.eprintln("Imported favorites: $n")
+        return 0u8
+    }
+
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, http.Client.Host, tls.Unaudited } {
+        let paths = blood_fm.config.resolve_paths()
+        cleanup_stale_session()
+        let engine = blood_fm.audio.create(paths.socket_file.clone(), ms_now())
+        let a = blood_fm.app.new()
+        refresh_telemetry(mut a)
+        load_top(mut a, ms_now())
+        restore_settings(mut a)
+        // Load saved playlist history (timestamps + stations) from DB
+        let dbh = blood_fm.db.db_path(blood_fm.config.resolve_paths().config_dir)
+        let _ = blood_fm.db.init(dbh.clone())
+        let hist = blood_fm.db.load_recent_history_lines(dbh, 50u64)
+        let rev = Vec.new<str>()
+        let hi = hist.len()
+        while hi > 0u64 {
+            let idx = hi - 1u64
+            rev.push(hist[idx].clone())
+            hi = idx
+        }
+        a.history = rev
+        blood_fm.app.log_ts(mut a, ms_now(), "BLOOD FM Aurora v0.1.0 started".clone())
+
+        let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+        let sigs_list = std.Vec.new<std.sys.Signal>()
+        sigs_list.push(std.sys.Signal.Int)
+        sigs_list.push(std.sys.Signal.Term)
+        let sigs_res: Option<std.sys.SignalWatcher> = try { Option.Some(std.sys.Signals.open(sigs_list)?) } catch { _ => Option.None }
+        let sigs = match move sigs_res {
+            .Some(w) => w,
+            .None => {
+                blood_fm.audio.close(move engine)
+                let _ = terminal.Host.close(move host)
+                return 1u8
+            },
+        }
+
+        let buf: [u8; 256] = [0u8; 256]
+        let last_tick = ms_now()
+        let last_saved_pid = 0u32
+        let running = true
+
+        while running && !a.should_quit {
+            let now = ms_now()
+            if now - last_tick >= 100u64 {
+                refresh_telemetry(mut a)
+                let ups = blood_fm.audio.poll(mut engine, now)
+                apply_audio_updates(mut a, ups, now)
+                // reconnect (capped, reset on success)
+                if engine.state == blood_fm.audio.PlaybackState.Streaming {
+                    if a.reconnect_count > 0u64 || a.pending_reconnect_url.len() > 0u64 {
+                        blood_fm.app.clear_reconnect(mut a)
+                        a.reconnect_count = 0u64
+                    }
+                }
+                let do_reconnect = false
+                if engine.want_play && engine.state == blood_fm.audio.PlaybackState.Error && a.pending_reconnect_url.len() == 0u64 && engine.current_url.len() > 0u64 {
+                    if a.reconnect_count < 5u64 {
+                        let url = engine.current_url.clone()
+                        blood_fm.app.schedule_reconnect(mut a, url, now, "Stream error; reconnecting (${a.reconnect_count + 1u64}/5)...".clone())
+                    } else {
+                        a.notice = "Reconnect failed after 5 attempts. Press R to retry.".clone()
+                    }
+                }
+                if do_reconnect == false && engine.want_play && blood_fm.app.can_reconnect_now(a, now) && a.reconnect_count <= 5u64 {
+                    do_reconnect = true
+                }
+                if do_reconnect {
+                    let url = a.pending_reconnect_url.clone()
+                    a.pending_reconnect_url = "".clone()
+                    blood_fm.app.log_ts(mut a, now, "Reconnecting...".clone())
+                    blood_fm.audio.play(mut engine, url, now, true)
+                }
+                if a.sleep_deadline_ms > 0u64 && now >= a.sleep_deadline_ms {
+                    stop_play(mut a, mut engine, now)
+                    a.sleep_deadline_ms = 0u64
+                    a.sleep_after_min = 0u64
+                    a.notice = "Sleep timer: stopped playback".clone()
+                    blood_fm.app.log_ts(mut a, now, "Sleep timer fired".clone())
+                }
+                // refresh session once mpv pid is known (fixes --stop)
+                if engine.child_pid > 0u32 && engine.child_pid != last_saved_pid && engine.current_url.len() > 0u64 {
+                    save_session(engine.child_pid, engine.socket_path.clone(), a.last_station_name.clone(), engine.current_url.clone())
+                    last_saved_pid = engine.child_pid
+                }
+                // when offline, periodically probe and auto-refresh
+                if a.offline && (now - a.last_net_check_ms) > 20_000u64 {
+                    a.last_net_check_ms = now
+                    let probe = blood_fm.radio_browser.fetch_top(1u64)
+                    if probe.ok {
+                        a.offline = false
+                        a.notice = "Internet back. Refreshing stations...".clone()
+                        blood_fm.app.log_ts(mut a, now, "Connectivity restored; refreshing".clone())
+                        load_top(mut a, now)
+                    } else {
+                        blood_fm.app.log_ts(mut a, now, "Still offline (probe failed)".clone())
+                    }
+                }
+                if !a.offline { a.last_net_check_ms = now }
+                // periodic background metadata sync
+                if !a.offline && a.last_sync_ms > 0u64 && (now - a.last_sync_ms) > 600_000u64 {
+                    a.last_sync_ms = now
+                    load_top(mut a, now)
+                    blood_fm.app.log_ts(mut a, now, "Background sync: refreshed stations/catalog cache".clone())
+                }
+                if a.last_sync_ms == 0u64 { a.last_sync_ms = now }
+                blood_fm.visualizer.tick_fallback(mut a.viz, engine.state == blood_fm.audio.PlaybackState.Streaming, a.muted, a.volume)
+                last_tick = now
+            }
+
+            let ws = host.size()
+            let cols = if ws.ws_col == 0u16 { 80u32 } else { ws.ws_col.to_u32() }
+            let rows = if ws.ws_row == 0u16 { 24u32 } else { ws.ws_row.to_u32() }
+            let lay = blood_fm.tui.layout.compute(cols, rows)
+            let list_rows = blood_fm.tui.layout.stations_visible_rows(rows)
+            if a.browse_mode == blood_fm.app.BrowseMode.Stations {
+                blood_fm.app.clamp_selection(mut a, list_rows)
+            } else {
+                let n = if a.browse_mode == blood_fm.app.BrowseMode.Countries { a.countries.len() } else if a.browse_mode == blood_fm.app.BrowseMode.Languages { a.languages.len() } else { a.tags.len() }
+                a.browse_selected = blood_fm.tui.layout.clamp_index(a.browse_selected, n)
+                a.browse_scroll = blood_fm.tui.layout.scroll_for(a.browse_selected, a.browse_scroll, list_rows, n)
+            }
+
+            draw(mut host, a, cols, rows, engine.state)
+
+            // signals
+            let sig: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(sigs)? } catch { _ => Option.None }
+            match sig {
+                .Some(_) => { running = false; a.should_quit = true },
+                .None => {},
+            }
+
+            // input
+            let n = host.read(ns_from_ms(50u64), mut buf)
+            if n > 0i64 {
+                let count = n.to_u64()
+                let i = 0u64
+                while i < count {
+                    let b = buf[i]
+                    // handle escape sequences for arrows
+                    if b == 27u8 && i + 2u64 < count && buf[i + 1u64] == 91u8 {
+                        let c = buf[i + 2u64]
+                        if c == 65u8 {
+                            if a.browse_mode == blood_fm.app.BrowseMode.Stations { blood_fm.app.move_selection(mut a, -1i64, blood_fm.tui.layout.stations_visible_rows(rows)) } else { move_browse_selection(mut a, -1i64, blood_fm.tui.layout.stations_visible_rows(rows)) }
+                            i = i + 3u64
+                            continue
+                        }
+                        if c == 66u8 {
+                            if a.browse_mode == blood_fm.app.BrowseMode.Stations { blood_fm.app.move_selection(mut a, 1i64, blood_fm.tui.layout.stations_visible_rows(rows)) } else { move_browse_selection(mut a, 1i64, blood_fm.tui.layout.stations_visible_rows(rows)) }
+                            i = i + 3u64
+                            continue
+                        }
+                    }
+                    handle_key_byte(mut a, mut engine, b, ms_now(), blood_fm.tui.layout.stations_visible_rows(rows))
+                    i = i + 1u64
+                }
+            }
+
+            // clean up engine errors for reconnect scheduling marker
+            if engine.state == blood_fm.audio.PlaybackState.Error && engine.want_play == false && a.pending_reconnect_url.len() > 0u64 {
+                // keep pending reconnect
+            }
+        }
+
+        // shutdown
+        let paths2 = blood_fm.config.resolve_paths()
+        let _ = blood_fm.config.save_favorites(paths2.favorites_file, a.favorites.clone())
+        let _ = blood_fm.config.save_cache(paths2.cache_file, a.stations.clone())
+        persist_settings(a)
+        clear_session()
+        blood_fm.audio.close(move engine)
+        let _ = try { std.sys.Signals.close(move sigs)? } catch { _ => {} }
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("BLOOD FM: goodbye.")
+        0u8
+    }
+}

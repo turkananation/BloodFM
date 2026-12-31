@@ -1,0 +1,23 @@
+# build artifacts
+/blood_fm
+/dist/
+/site/dist/
+/target/
+**/.blood-cache/
+/.blood/
+/tmp/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# logs
+*.log
+
+# local runtime
+*.sqlite3
+*.sqlite

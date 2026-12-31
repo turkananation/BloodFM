@@ -1,0 +1,292 @@
+namespace blood_fm.tui.render
+
+fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 { if v < lo { lo } else if v > hi { hi } else { v } }
+fn parse_u64_simple(s: str) -> u64 {
+    let out = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 { out = out * 10u64 + (b - 48u8).to_u64() } else { break }
+        i = i + 1u64
+    }
+    out
+}
+pub fn sanitize(s: str) -> str { std.text.escape_term_hazards(s) }
+pub fn clean_prefix(s: str) -> str {
+    let t = std.text.trim(s)
+    let t2 = if t.starts_with("#EXTINF:-1,") { t[11..t.len()].clone() } else { t }
+    let t3 = if t2.starts_with("EXTINF:-1,") { t2[10..t2.len()].clone() } else { t2 }
+    std.text.trim(t3)
+}
+pub fn fit(s: str, width: u64) -> str {
+    let t = sanitize(s)
+    let w = std.text.str_width(t)
+    if w <= width { return t }
+    let out = std.text.Builder.with_capacity(width + 4u64)
+    let i = 0u64
+    let n = 0u64
+    let max = if width > 3u64 { width - 3u64 } else { width }
+    while i < t.len() && n < max {
+        let b = t.byte(i)
+        if b < 128u8 { out.push_byte(b); i = i + 1u64; n = n + 1u64 }
+        else { let next = std.text.next_grapheme(t, i); if next > i { out.push_str_range(t, i, next - i); n = n + 1u64; i = next } else { i = i + 1u64 } }
+    }
+    if width > 3u64 { out.push_str("...") }
+    out.finish()
+}
+pub fn pad(s: str, width: u64) -> str {
+    let t = fit(s, width)
+    let w = std.text.str_width(t)
+    if w >= width { return t }
+    let out = std.text.Builder.with_capacity(width + 8u64)
+    out.push_str(t)
+    let i = w
+    while i < width { out.push_str(" "); i = i + 1u64 }
+    out.finish()
+}
+pub fn fmt_clock(h: u64, m: u64, s: u64) -> str {
+    let hh = if h < 10u64 { "0$h" } else { "$h" }
+    let mm = if m < 10u64 { "0$m" } else { "$m" }
+    let ss = if s < 10u64 { "0$s" } else { "$s" }
+    "$hh:$mm:$ss".clone()
+}
+pub fn meter_blocks(pct: u64, width: u64) -> str {
+    let p = clamp_u64(pct, 0u64, 100u64)
+    let filled = p * width / 100u64
+    let out = std.text.Builder.with_capacity(width * 3u64)
+    let i = 0u64
+    while i < width { if i < filled { out.push_str("█") } else { out.push_str("░") }; i = i + 1u64 }
+    out.finish()
+}
+fn repeat_h(n: u64) -> str {
+    let out = std.text.Builder.with_capacity(n * 3u64)
+    let i = 0u64
+    while i < n { out.push_str("─"); i = i + 1u64 }
+    out.finish()
+}
+fn box_top(title: str, inner: u64) -> str { let t = " $title "; let w = std.text.str_width(t); if inner <= w + 2u64 { return "┌${repeat_h(inner)}┐".clone() }; let rem = inner - w; let left = rem / 2u64; let right = rem - left; "┌${repeat_h(left)}$t${repeat_h(right)}┐".clone() }
+fn box_bot(inner: u64) -> str { "└${repeat_h(inner)}┘".clone() }
+
+pub struct FrameInput {
+    pub cols: u32, pub rows: u32, pub state: blood_fm.audio.PlaybackState, pub muted: bool,
+    pub volume: u64, pub sys_volume_pct: u64, pub sys_muted: bool, pub buffer_health: u64, pub sleep_after_min: u64,
+    pub station_name: str, pub station_host: str, pub station_meta: str, pub now_title: str, pub now_artist: str,
+    pub codec: str, pub bitrate_bps: u64, pub samplerate: u64, pub channels: str, pub reconnect_count: u64,
+    pub selected: u64, pub scroll: u64, pub tab: str, pub browse_mode: str, pub browse_selected: u64, pub browse_scroll: u64,
+    pub search_mode: bool, pub search_query: str, pub filter_text: str,
+    pub local_clock: str, pub utc_clock: str, pub cpu_pct: str, pub mem_pct: str, pub notice: str, pub offline: bool,
+}
+pub struct RenderExtras { pub theme_name: str, pub show_details: bool, pub command_prompt: str, pub cache_age_ms: u64 }
+pub fn default_extras() -> RenderExtras { RenderExtras { theme_name: "aurora".clone(), show_details: false, command_prompt: "".clone(), cache_age_ms: 0u64 } }
+
+fn row_at(mut out: std.text.Builder, row: u32, col: u32, text: str) { out.push_str(blood_fm.tui.theme.move_to(row, col)); out.push_str(text) }
+fn put_box_line(mut out: std.text.Builder, row: u32, col: u32, inner_w: u64, text: str, fg: str) { row_at(mut out, row, col, "${blood_fm.tui.theme.FG_CRIMSON}│$fg${pad(text, inner_w)}${blood_fm.tui.theme.FG_CRIMSON}│${blood_fm.tui.theme.BASE}") }
+fn state_display(state: blood_fm.audio.PlaybackState, muted: bool) -> str { let s = blood_fm.audio.state_label(state); if muted { "MUTED::$s".clone() } else { "$s".clone() } }
+fn station_row_text(st: blood_fm.radio_browser.Station, selected: bool, fav: bool) -> str { let marker = if selected { ">" } else { " " }; let heart = if fav { "*" } else { " " }; let name = clean_prefix(st.name); "$marker$heart ${name}".clone() }
+
+pub fn render(input: FrameInput, stations: Vec<blood_fm.radio_browser.Station>, favorites: Vec<blood_fm.radio_browser.Station>, countries: Vec<blood_fm.radio_browser.NameCount>, languages: Vec<blood_fm.radio_browser.NameCount>, tags: Vec<blood_fm.radio_browser.NameCount>, visual: blood_fm.visualizer.Visualizer, history: Vec<str>, logs: Vec<str>) -> str {
+    render_frame(input, default_extras(), stations, favorites, countries, languages, tags, visual, history, logs)
+}
+
+pub fn render_frame(input: FrameInput, extras: RenderExtras, stations: Vec<blood_fm.radio_browser.Station>, favorites: Vec<blood_fm.radio_browser.Station>, countries: Vec<blood_fm.radio_browser.NameCount>, languages: Vec<blood_fm.radio_browser.NameCount>, tags: Vec<blood_fm.radio_browser.NameCount>, visual: blood_fm.visualizer.Visualizer, history: Vec<str>, logs: Vec<str>) -> str {
+    let cols = if input.cols < 100u32 { 100u32 } else { input.cols }
+    let rows = if input.rows < 28u32 { 28u32 } else { input.rows }
+    let (left_w, center_w, right_w) = blood_fm.tui.layout.split_3(cols)
+    let left_i = if left_w > 2u32 { left_w.to_u64() - 2u64 } else { 20u64 }
+    let center_i = if center_w > 2u32 { center_w.to_u64() - 2u64 } else { 20u64 }
+    let right_i = if right_w > 2u32 { right_w.to_u64() - 2u64 } else { 20u64 }
+    let out = std.text.Builder.with_capacity((cols.to_u64() * rows.to_u64()) * 2u64)
+    out.push_str(blood_fm.tui.theme.HIDE_CURSOR)
+    out.push_str(blood_fm.tui.theme.BASE)
+    out.push_str(blood_fm.tui.theme.CLEAR)
+    out.push_str(blood_fm.tui.theme.HOME)
+    let st = state_display(input.state, input.muted)
+    let net = if input.offline { " [OFFLINE]" } else { "" }
+    let top = " [ AURORA v0.1.0 - BLOOD FM Radio - $st ]$net".clone()
+    let cpu_n = parse_u64_simple(input.cpu_pct.clone())
+    let right_top = "CPU ${meter_blocks(clamp_u64(cpu_n,0u64,100u64), 10u64)} ${cpu_n}%  BFR: ${input.buffer_health}%  UTC ${input.utc_clock}  ${input.local_clock}".clone()
+    row_at(mut out, 0u32, 0u32, "${blood_fm.tui.theme.BG}${blood_fm.tui.theme.FG}")
+    out.push_str(pad(top, cols.to_u64() - std.text.str_width(right_top) - 1u64))
+    out.push_str("${blood_fm.tui.theme.FG_RED}")
+    out.push_str(right_top)
+    out.push_str(blood_fm.tui.theme.BASE)
+    let body_y = 1u32
+    let footer_y = if rows > 1u32 { rows - 1u32 } else { 1u32 }
+    let body_h = if footer_y > body_y { footer_y - body_y } else { 10u32 }
+    let left_top_h = body_h * 48u32 / 100u32
+    let left_bot_y = body_y + left_top_h
+    let left_bot_h = if body_h > left_top_h { body_h - left_top_h } else { 4u32 }
+    // left list
+    row_at(mut out, body_y, 0u32, "${blood_fm.tui.theme.FG_CRIMSON}${box_top("STATIONS".clone(), left_i)}${blood_fm.tui.theme.BASE}")
+    let i = 0u64
+    let max_rows = if left_top_h > 2u32 { left_top_h.to_u64() - 2u64 } else { 1u64 }
+    while i < max_rows {
+        let y = body_y + 1u32 + i.to_u32()
+        if input.browse_mode == "countries" || input.browse_mode == "languages" || input.browse_mode == "tags" {
+            let total = if input.browse_mode == "countries" { countries.len() } else if input.browse_mode == "languages" { languages.len() } else { tags.len() }
+            let idx = input.browse_scroll + i
+            let txt = if idx < total { let item = if input.browse_mode == "countries" { countries[idx].clone() } else if input.browse_mode == "languages" { languages[idx].clone() } else { tags[idx].clone() }; let sel = idx == input.browse_selected; if sel { "> ${item.name} (${item.count})".clone() } else { "  ${item.name} (${item.count})".clone() } } else { "".clone() }
+            let sel_row = (input.browse_scroll + i) == input.browse_selected && (input.browse_scroll + i) < total
+            if sel_row { row_at(mut out, y, 0u32, "${blood_fm.tui.theme.FG_CRIMSON}│${blood_fm.tui.theme.SELECTED}${pad(txt, left_i)}${blood_fm.tui.theme.RESET}${blood_fm.tui.theme.FG_CRIMSON}│${blood_fm.tui.theme.BASE}") } else { put_box_line(mut out, y, 0u32, left_i, txt, blood_fm.tui.theme.FG) }
+        } else {
+            let idx = input.scroll + i
+            let txt = if idx < stations.len() { let stn = stations[idx].clone(); let fav = blood_fm.radio_browser.is_favorite(favorites, stn.uuid.clone()); station_row_text(stn, idx == input.selected, fav) } else { "".clone() }
+            let sel_row = idx == input.selected && idx < stations.len()
+            if sel_row { row_at(mut out, y, 0u32, "${blood_fm.tui.theme.FG_CRIMSON}│${blood_fm.tui.theme.SELECTED}${pad(txt, left_i)}${blood_fm.tui.theme.RESET}${blood_fm.tui.theme.FG_CRIMSON}│${blood_fm.tui.theme.BASE}") } else { put_box_line(mut out, y, 0u32, left_i, txt, blood_fm.tui.theme.FG) }
+        }
+        i = i + 1u64
+    }
+    row_at(mut out, left_bot_y - 1u32, 0u32, "${blood_fm.tui.theme.FG_CRIMSON}${box_bot(left_i)}${blood_fm.tui.theme.BASE}")
+    // favorites panel
+    row_at(mut out, left_bot_y, 0u32, "${blood_fm.tui.theme.FG_CRIMSON}${box_top("STATION DIRECTORY & FAVORITES".clone(), left_i)}${blood_fm.tui.theme.BASE}")
+    let j = 0u64
+    let max_rows2 = if left_bot_h > 2u32 { left_bot_h.to_u64() - 2u64 } else { 1u64 }
+    while j < max_rows2 {
+        let y = left_bot_y + 1u32 + j.to_u32()
+        let txt = if j < favorites.len() { let stn = favorites[j].clone(); station_row_text(stn, false, true) } else { "".clone() }
+        put_box_line(mut out, y, 0u32, left_i, txt, blood_fm.tui.theme.FG_ROSE)
+        j = j + 1u64
+    }
+    row_at(mut out, footer_y - 1u32, 0u32, "${blood_fm.tui.theme.FG_CRIMSON}${box_bot(left_i)}${blood_fm.tui.theme.BASE}")
+    // center
+    let cx = left_w
+    row_at(mut out, body_y, cx, "${blood_fm.tui.theme.FG_CRIMSON}${box_top("NOW PLAYING".clone(), center_i)}${blood_fm.tui.theme.BASE}")
+    let center_rows = if body_h > 2u32 { body_h.to_u64() - 2u64 } else { 1u64 }
+    let spec_w = if center_i > 2u64 { center_i - 2u64 } else { center_i }
+    let spec_h = if center_rows > 14u64 { center_rows - 8u64 } else { (center_rows * 2u64) / 3u64 }
+    let spec = blood_fm.visualizer.render_rows(visual, spec_w, spec_h)
+    let meta1 = fit(" ${input.station_name}".clone(), center_i)
+    let now = if input.now_title.len() > 0u64 { input.now_title.clone() } else { input.now_artist.clone() }
+    let meta2 = fit(" ♪ $now".clone(), center_i)
+    let meta3 = fit(" ${input.station_meta}".clone(), center_i)
+    let vu_l = meter_blocks(clamp_u64(blood_fm.visualizer.peak(visual) * 8u64, 0u64, 100u64), 14u64)
+    let vu_r = meter_blocks(clamp_u64((blood_fm.visualizer.peak(visual) * 7u64 + input.buffer_health / 2u64) / 1u64, 0u64, 100u64), 14u64)
+    let sleep_txt = if input.sleep_after_min == 0u64 { "off".clone() } else { "${input.sleep_after_min}m".clone() }
+    let sig1 = fit(" VU L $vu_l  R $vu_r".clone(), center_i)
+    let sig2 = fit(" BUF ${input.buffer_health}%  SYS ${input.sys_volume_pct}%  SLEEP $sleep_txt  NET ${input.station_host}".clone(), center_i)
+    let k = 0u64
+    while k < center_rows {
+        let y = body_y + 1u32 + k.to_u32()
+        if k < spec_h && k < spec.len() { put_box_line(mut out, y, cx, center_i, spec[k].clone(), blood_fm.tui.theme.FG_RED) }
+        else if k == spec_h { put_box_line(mut out, y, cx, center_i, meta1.clone(), blood_fm.tui.theme.FG) }
+        else if k == spec_h + 1u64 { put_box_line(mut out, y, cx, center_i, meta2.clone(), blood_fm.tui.theme.FG_ROSE) }
+        else if k == spec_h + 2u64 { put_box_line(mut out, y, cx, center_i, meta3.clone(), blood_fm.tui.theme.FG_ROSE) }
+        else if k == spec_h + 3u64 { put_box_line(mut out, y, cx, center_i, sig1.clone(), blood_fm.tui.theme.FG_RED) }
+        else if k == spec_h + 4u64 { put_box_line(mut out, y, cx, center_i, sig2.clone(), blood_fm.tui.theme.FG_ROSE) }
+        else { put_box_line(mut out, y, cx, center_i, "".clone(), blood_fm.tui.theme.FG) }
+        k = k + 1u64
+    }
+    row_at(mut out, footer_y - 1u32, cx, "${blood_fm.tui.theme.FG_CRIMSON}${box_bot(center_i)}${blood_fm.tui.theme.BASE}")
+    // right
+    let rx = left_w + center_w
+    row_at(mut out, body_y, rx, "${blood_fm.tui.theme.FG_CRIMSON}${box_top("TUNER & CONTROL".clone(), right_i)}${blood_fm.tui.theme.BASE}")
+    let t0 = fit("  BLOOD FM  ::  STUDIO MODE  ::  ${input.tab}".clone(), right_i)
+    let t1 = " [<< p] PREV   [ENTER] PLAY   NEXT [n >>]   [r] RANDOM ".clone()
+    let t2 = " [1]FAV [2]REC [3]TOP [4]CTRY [5]LANG [6]TAG [/] SRCH ".clone()
+    let t3 = " System Volume: ${meter_blocks(if input.sys_volume_pct > 100u64 { 100u64 } else { input.sys_volume_pct }, 20u64)} ${input.sys_volume_pct}%${if input.sys_muted { " [MUTED]" } else { "" }}".clone()
+    let t4 = " Sleep: ${if input.sleep_after_min == 0u64 { "off".clone() } else { "${input.sleep_after_min}m".clone() }}  [z] timer  [m] mini  [?] help".clone()
+    put_box_line(mut out, body_y + 1u32, rx, right_i, t0, blood_fm.tui.theme.FG)
+    put_box_line(mut out, body_y + 2u32, rx, right_i, t1, blood_fm.tui.theme.FG_RED)
+    put_box_line(mut out, body_y + 3u32, rx, right_i, t2, blood_fm.tui.theme.FG_ROSE)
+    put_box_line(mut out, body_y + 4u32, rx, right_i, t3, blood_fm.tui.theme.FG)
+    put_box_line(mut out, body_y + 5u32, rx, right_i, t4, blood_fm.tui.theme.FG_ROSE)
+    row_at(mut out, body_y + 6u32, rx, "${blood_fm.tui.theme.FG_CRIMSON}${box_bot(right_i)}${blood_fm.tui.theme.BASE}")
+    row_at(mut out, body_y + 7u32, rx, "${blood_fm.tui.theme.FG_CRIMSON}${box_top("STREAM INFO / LOG".clone(), right_i)}${blood_fm.tui.theme.BASE}")
+    let log_rows = 6u64
+    let li = 0u64
+    let start = if logs.len() > log_rows { logs.len() - log_rows } else { 0u64 }
+    while li < log_rows {
+        let idx = start + li
+        let line = if idx < logs.len() { logs[idx].clone() } else { "".clone() }
+        put_box_line(mut out, body_y + 8u32 + li.to_u32(), rx, right_i, line, blood_fm.tui.theme.FG_ROSE)
+        li = li + 1u64
+    }
+    row_at(mut out, body_y + 8u32 + log_rows.to_u32(), rx, "${blood_fm.tui.theme.FG_CRIMSON}${box_bot(right_i)}${blood_fm.tui.theme.BASE}")
+    let hy = body_y + 9u32 + log_rows.to_u32()
+    let avail = if footer_y > hy + 2u32 { (footer_y - hy - 2u32).to_u64() } else { 6u64 }
+    let details_rows = if extras.show_details && avail > 10u64 { 6u64 } else { 0u64 }
+    let hist_rows = if avail > details_rows + 2u64 { avail - details_rows } else { 4u64 }
+    let hist_inner = if hist_rows > 2u64 { hist_rows - 2u64 } else { 1u64 }
+    let hist_top = box_top("PLAYLIST / HISTORY".clone(), right_i)
+    row_at(mut out, hy, rx, "${blood_fm.tui.theme.FG_CRIMSON}$hist_top${blood_fm.tui.theme.BASE}")
+    let hi = 0u64
+    let hstart = if history.len() > hist_inner { history.len() - hist_inner } else { 0u64 }
+    while hi < hist_inner {
+        let idx = hstart + hi
+        let line = if idx < history.len() { history[idx].clone() } else { "".clone() }
+        put_box_line(mut out, hy + 1u32 + hi.to_u32(), rx, right_i, line, blood_fm.tui.theme.FG)
+        hi = hi + 1u64
+    }
+    row_at(mut out, hy + 1u32 + hist_inner.to_u32(), rx, "${blood_fm.tui.theme.FG_CRIMSON}${box_bot(right_i)}${blood_fm.tui.theme.BASE}")
+    if details_rows > 0u64 {
+        let dy = hy + 2u32 + hist_inner.to_u32()
+        let det_top = box_top("STATION DETAILS".clone(), right_i)
+        row_at(mut out, dy, rx, "${blood_fm.tui.theme.FG_CRIMSON}$det_top${blood_fm.tui.theme.BASE}")
+        let d1 = fit(" Name: ${input.station_name}".clone(), right_i)
+        let now = if input.now_title.len() > 0u64 { input.now_title.clone() } else { input.now_artist.clone() }
+        let d2 = fit(" Now:  $now".clone(), right_i)
+        let d3 = fit(" Host: ${input.station_host}".clone(), right_i)
+        let d4 = fit(" Meta: ${input.station_meta}".clone(), right_i)
+        let inner_d = if details_rows > 2u64 { details_rows - 2u64 } else { 1u64 }
+        let di = 0u64
+        while di < inner_d {
+            let line = if di == 0u64 { d1.clone() } else if di == 1u64 { d2.clone() } else if di == 2u64 { d3.clone() } else if di == 3u64 { d4.clone() } else { "".clone() }
+            put_box_line(mut out, dy + 1u32 + di.to_u32(), rx, right_i, line, blood_fm.tui.theme.FG_ROSE)
+            di = di + 1u64
+        }
+        row_at(mut out, dy + 1u32 + inner_d.to_u32(), rx, "${blood_fm.tui.theme.FG_CRIMSON}${box_bot(right_i)}${blood_fm.tui.theme.BASE}")
+    }
+    let footer = " [j/k/↑↓] move [enter] play [n/p] next/prev [space] mute [x] stop [+/-] vol [/] search [r] random [R] retry [f] fav [z] sleep [d] details [g] sync [t] theme [m] mini [:] cmd [1-7] tabs [?] help [q] quit ".clone()
+    row_at(mut out, footer_y, 0u32, "${blood_fm.tui.theme.SELECTED}${pad(footer, cols.to_u64())}${blood_fm.tui.theme.RESET}")
+    out.push_str(blood_fm.tui.theme.SHOW_CURSOR)
+    out.finish()
+}
+
+pub fn render_mini(input: FrameInput, visual: blood_fm.visualizer.Visualizer) -> str {
+    let cols = if input.cols < 40u32 { 40u32 } else { input.cols }
+    let rows = if input.rows < 3u32 { 3u32 } else { input.rows }
+    let out = std.text.Builder.with_capacity(cols.to_u64() * rows.to_u64())
+    out.push_str(blood_fm.tui.theme.HIDE_CURSOR)
+    out.push_str(blood_fm.tui.theme.BASE)
+    out.push_str(blood_fm.tui.theme.CLEAR)
+    out.push_str(blood_fm.tui.theme.HOME)
+    let st = state_display(input.state, input.muted)
+    let line1 = fit(" BLOOD FM [$st] ${input.station_name}  ${input.local_clock}".clone(), cols.to_u64())
+    let spec = blood_fm.visualizer.render_compact(visual, if cols > 6u32 { cols.to_u64() - 2u64 } else { cols.to_u64() })
+    let now = if input.now_title.len() > 0u64 { input.now_title.clone() } else { input.now_artist.clone() }
+    let line2 = fit(" $spec".clone(), cols.to_u64())
+    let line3 = fit(" ♪ $now | VOL ${input.sys_volume_pct}% | ${input.notice}".clone(), cols.to_u64())
+    row_at(mut out, 0u32, 0u32, "${blood_fm.tui.theme.SELECTED}${pad(line1, cols.to_u64())}${blood_fm.tui.theme.RESET}")
+    row_at(mut out, 1u32, 0u32, "${blood_fm.tui.theme.FG_RED}${pad(line2, cols.to_u64())}${blood_fm.tui.theme.BASE}")
+    row_at(mut out, 2u32, 0u32, "${blood_fm.tui.theme.FG_ROSE}${pad(line3, cols.to_u64())}${blood_fm.tui.theme.BASE}")
+    let i = 3u32
+    while i < rows { row_at(mut out, i, 0u32, pad("".clone(), cols.to_u64())); i = i + 1u32 }
+    out.push_str(blood_fm.tui.theme.SHOW_CURSOR)
+    out.finish()
+}
+
+pub fn render_help_overlay(cols: u32, rows: u32) -> str {
+    let w = if cols > 20u32 { cols - 8u32 } else { cols }
+    let h = if rows > 10u32 { rows - 6u32 } else { rows }
+    let x = if cols > w { (cols - w) / 2u32 } else { 0u32 }
+    let y = if rows > h { (rows - h) / 2u32 } else { 0u32 }
+    let out = std.text.Builder.with_capacity(2048u64)
+    row_at(mut out, y, x, "${blood_fm.tui.theme.FG_CRIMSON}${box_top("HELP".clone(), if w>2u32 { w.to_u64()-2u64 } else { 10u64 })}${blood_fm.tui.theme.BASE}")
+    let i = 0u64
+    let max = if h > 2u32 { h.to_u64() - 2u64 } else { 1u64 }
+    while i < max {
+        let line = if i == 0u64 { "j/k/Arrows move  Enter play  n/p next/prev  r random  R retry".clone() }
+        else if i == 1u64 { "Space mute  +/- volume  x stop  q quit+stop  --stop from shell".clone() }
+        else if i == 2u64 { "1 Fav 2 Recent 3 Top 4 Countries 5 Languages 6 Tags 7 Search".clone() }
+        else if i == 3u64 { "/ search  f favorite  z sleep  g sync  d details  t theme  m mini".clone() }
+        else if i == 4u64 { ": command mode (refresh|mini|help|theme aurora|theme mono|export)".clone() }
+        else if i == 5u64 { "Offline: cached data auto-loads; auto-refresh when internet returns".clone() }
+        else { "".clone() }
+        put_box_line(mut out, y + 1u32 + i.to_u32(), x, if w>2u32 { w.to_u64()-2u64 } else { 10u64 }, line, blood_fm.tui.theme.FG)
+        i = i + 1u64
+    }
+    row_at(mut out, y + h - 1u32, x, "${blood_fm.tui.theme.FG_CRIMSON}${box_bot(if w>2u32 { w.to_u64()-2u64 } else { 10u64 })}${blood_fm.tui.theme.BASE}")
+    out.finish()
+}
+pub fn compose_with_help(base: str, cols: u32, rows: u32) -> str { let out = std.text.Builder.with_capacity(base.len() + 2048u64); out.push_str(base); out.push_str(render_help_overlay(cols, rows)); out.finish() }
+pub fn should_use_mini(cols: u32, rows: u32, force_mini: bool) -> bool { if force_mini { return true }; blood_fm.tui.layout.is_mini(cols, rows) }

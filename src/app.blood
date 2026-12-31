@@ -1,0 +1,273 @@
+namespace blood_fm.app
+
+@derive(std.Eq, Copy)
+pub enum Tab { Favorites, Recent, Top, Countries, Languages, Tags, Search }
+
+@derive(std.Eq, Copy)
+pub enum BrowseMode { Stations, Countries, Languages, Tags }
+
+pub struct App {
+    pub stations: Vec<blood_fm.radio_browser.Station>,
+    pub favorites: Vec<blood_fm.radio_browser.Station>,
+    pub countries: Vec<blood_fm.radio_browser.NameCount>,
+    pub languages: Vec<blood_fm.radio_browser.NameCount>,
+    pub tags: Vec<blood_fm.radio_browser.NameCount>,
+    pub browse_mode: BrowseMode,
+    pub browse_selected: u64,
+    pub browse_scroll: u64,
+    pub selected: u64,
+    pub scroll: u64,
+    pub tab: Tab,
+    pub search_mode: bool,
+    pub search_query: str,
+    pub filter_text: str,
+    pub notice: str,
+    pub logs: Vec<str>,
+    pub history: Vec<str>,
+    pub should_quit: bool,
+    pub volume: u64,
+    pub muted: bool,
+    pub sys_volume_pct: u64,
+    pub sys_muted: bool,
+    pub sleep_after_min: u64,
+    pub sleep_deadline_ms: u64,
+    pub reconnect_count: u64,
+    pub reconnect_deadline_ms: u64,
+    pub reconnect_backoff_ms: u64,
+    pub pending_reconnect_url: str,
+    pub last_station_uuid: str,
+    pub last_station_name: str,
+    pub last_station_host: str,
+    pub last_station_meta: str,
+    pub now_title: str,
+    pub now_artist: str,
+    pub codec: str,
+    pub bitrate_bps: u64,
+    pub samplerate: u64,
+    pub channels: str,
+    pub buffer_health: u64,
+    pub cpu_pct: str,
+    pub mem_pct: str,
+    pub cpu_last_total: u64,
+    pub cpu_last_proc: u64,
+    pub local_clock: str,
+    pub utc_clock: str,
+    pub offline: bool,
+    pub last_net_check_ms: u64,
+    pub show_help: bool,
+    pub mini_mode: bool,
+    pub show_details: bool,
+    pub theme_name: str,
+    pub command_mode: bool,
+    pub command_text: str,
+    pub last_sync_ms: u64,
+    pub eq_name: str,
+    pub recording: bool,
+    pub page_offset: u64,
+    pub viz: blood_fm.visualizer.Visualizer,
+}
+
+pub fn new() -> App {
+    App {
+        stations: Vec.new<blood_fm.radio_browser.Station>(),
+        favorites: Vec.new<blood_fm.radio_browser.Station>(),
+        countries: Vec.new<blood_fm.radio_browser.NameCount>(),
+        languages: Vec.new<blood_fm.radio_browser.NameCount>(),
+        tags: Vec.new<blood_fm.radio_browser.NameCount>(),
+        browse_mode: BrowseMode.Stations,
+        browse_selected: 0u64,
+        browse_scroll: 0u64,
+        selected: 0u64,
+        scroll: 0u64,
+        tab: Tab.Top,
+        search_mode: false,
+        search_query: "".clone(),
+        filter_text: "".clone(),
+        notice: "Loading stations from Radio Browser...".clone(),
+        logs: Vec.new<str>(),
+        history: Vec.new<str>(),
+        should_quit: false,
+        volume: 75u64,
+        muted: false,
+        sys_volume_pct: 100u64,
+        sys_muted: false,
+        sleep_after_min: 0u64,
+        sleep_deadline_ms: 0u64,
+        reconnect_count: 0u64,
+        reconnect_deadline_ms: 0u64,
+        reconnect_backoff_ms: 1000u64,
+        pending_reconnect_url: "".clone(),
+        last_station_uuid: "".clone(),
+        last_station_name: "No station selected".clone(),
+        last_station_host: "-".clone(),
+        last_station_meta: "".clone(),
+        now_title: "".clone(),
+        now_artist: "".clone(),
+        codec: "".clone(),
+        bitrate_bps: 0u64,
+        samplerate: 0u64,
+        channels: "".clone(),
+        buffer_health: 0u64,
+        cpu_pct: "0".clone(),
+        mem_pct: "ok".clone(),
+        cpu_last_total: 0u64,
+        cpu_last_proc: 0u64,
+        local_clock: "--:--:--".clone(),
+        utc_clock: "--:--:--".clone(),
+        offline: false,
+        last_net_check_ms: 0u64,
+        show_help: false,
+        mini_mode: false,
+        show_details: false,
+        theme_name: "aurora".clone(),
+        command_mode: false,
+        command_text: "".clone(),
+        last_sync_ms: 0u64,
+        eq_name: "flat".clone(),
+        recording: false,
+        page_offset: 0u64,
+        viz: blood_fm.visualizer.new(),
+    }
+}
+
+fn push_capped(mut items: Vec<str>, move line: str, max: u64) {
+    items.push(move line)
+    while items.len() > max {
+        let _ = try { items.remove(0u64)? } catch { _ => "".clone() };
+    }
+}
+
+pub fn log(mut a: App, msg: str) {
+    let line = sanitize_line(msg)
+    push_capped(mut a.logs, line, 200u64)
+}
+
+pub fn log_ts(mut a: App, now_ms: u64, msg: str) {
+    let secs = now_ms / 1000u64
+    let h = (secs / 3600u64) % 24u64
+    let m = (secs / 60u64) % 60u64
+    let s = secs % 60u64
+    let hh = if h < 10u64 { "0$h" } else { "$h" }
+    let mm = if m < 10u64 { "0$m" } else { "$m" }
+    let ss = if s < 10u64 { "0$s" } else { "$s" }
+    log(mut a, "[$hh:$mm:$ss] $msg".clone())
+}
+
+fn sanitize_line(s: str) -> str { std.text.escape_term_hazards(s) }
+
+pub fn clamp_selection(mut a: App, list_rows: u64) {
+    a.selected = blood_fm.tui.layout.clamp_index(a.selected, a.stations.len())
+    a.scroll = blood_fm.tui.layout.scroll_for(a.selected, a.scroll, list_rows, a.stations.len())
+}
+
+pub fn move_selection(mut a: App, delta: i64, list_rows: u64) {
+    let n = a.stations.len()
+    if n == 0u64 { return }
+    let cur = a.selected.to_i64()
+    let next0 = cur + delta
+    let next1 = if next0 < 0i64 { 0i64 } else { next0 }
+    let max = (n - 1u64).to_i64()
+    let next2 = if next1 > max { max } else { next1 }
+    a.selected = next2.to_u64()
+    clamp_selection(mut a, list_rows)
+}
+
+pub fn selected_station(a: App) -> Option<blood_fm.radio_browser.Station> {
+    if a.stations.len() == 0u64 { return Option.None }
+    let idx = blood_fm.tui.layout.clamp_index(a.selected, a.stations.len())
+    Option.Some(a.stations[idx].clone())
+}
+
+pub fn apply_filter(mut a: App, source: Vec<blood_fm.radio_browser.Station>, query: str) {
+    a.filter_text = query.clone()
+    a.stations = blood_fm.radio_browser.filter_stations(source, query)
+    a.selected = 0u64
+    a.scroll = 0u64
+}
+
+pub fn set_stations(mut a: App, move stations: Vec<blood_fm.radio_browser.Station>, move label: str) {
+    a.stations = stations
+    a.selected = 0u64
+    a.scroll = 0u64
+    a.notice = label
+}
+
+pub fn current_tab_name(tab: Tab) -> str {
+    match tab {
+        Tab.Favorites => "Favorites".clone(),
+        Tab.Recent => "Recent".clone(),
+        Tab.Top => "Top Clicks".clone(),
+        Tab.Countries => "Countries".clone(),
+        Tab.Languages => "Languages".clone(),
+        Tab.Tags => "Tags".clone(),
+        Tab.Search => "Search Results".clone(),
+    }
+}
+
+pub fn remember_history(mut a: App, line: str) {
+    if line.len() == 0u64 { return }
+    if a.history.len() > 0u64 {
+        let last = a.history[a.history.len() - 1u64].clone()
+        if last == line { return }
+    }
+    push_capped(mut a.history, line.clone(), 50u64)
+}
+
+pub fn set_now_playing_station(mut a: App, st: blood_fm.radio_browser.Station) {
+    a.last_station_uuid = st.uuid.clone()
+    a.last_station_name = blood_fm.radio_browser.display_name(st.clone())
+    a.last_station_host = blood_fm.radio_browser.station_host(st.clone())
+    let tags = if st.tags.len() > 0u64 { st.tags.clone() } else { st.language.clone() }
+    a.last_station_meta = "${st.countrycode} ${st.country} | ${tags} | ${st.codec} ${st.bitrate}k".clone()
+    a.now_title = "".clone()
+    a.now_artist = "".clone()
+    a.codec = "".clone()
+    a.bitrate_bps = 0u64
+    a.samplerate = 0u64
+    a.channels = "".clone()
+    a.buffer_health = 0u64
+}
+
+pub fn toggle_favorite(mut a: App) {
+    let sel = selected_station(a)
+    match sel {
+        .Some(st) => {
+            if blood_fm.radio_browser.is_favorite(a.favorites, st.uuid.clone()) {
+                a.favorites = blood_fm.radio_browser.remove_favorite(a.favorites.clone(), st.uuid.clone())
+                a.notice = "Removed favorite".clone()
+            } else {
+                a.favorites = blood_fm.radio_browser.add_favorite(a.favorites.clone(), st.clone())
+                a.notice = "Saved favorite".clone()
+            }
+        },
+        .None => { a.notice = "No station selected".clone() },
+    }
+}
+
+pub fn pick_random_index(a: App, now_ns: u64) -> Option<u64> {
+    let n = a.stations.len()
+    if n == 0u64 { return Option.None }
+    let seed = now_ns ^ (a.selected * 2654435761u64)
+    Option.Some(seed % n)
+}
+
+pub fn can_reconnect_now(a: App, now_ms: u64) -> bool {
+    a.pending_reconnect_url.len() > 0u64 && now_ms >= a.reconnect_deadline_ms
+}
+
+pub fn schedule_reconnect(mut a: App, move url: str, now_ms: u64, reason: str) {
+    a.pending_reconnect_url = url
+    a.reconnect_count = a.reconnect_count + 1u64
+    let backoff = a.reconnect_backoff_ms
+    a.reconnect_deadline_ms = now_ms + backoff
+    let next = if backoff < 8000u64 { backoff * 2u64 } else { 15000u64 }
+    a.reconnect_backoff_ms = next
+    a.notice = reason.clone()
+}
+
+pub fn clear_reconnect(mut a: App) {
+    a.pending_reconnect_url = "".clone()
+    a.reconnect_deadline_ms = 0u64
+    a.reconnect_backoff_ms = 1000u64
+    a.reconnect_count = 0u64
+}

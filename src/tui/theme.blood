@@ -1,0 +1,250 @@
+namespace blood_fm.tui.theme
+
+/// Flat truecolor palette for BLOOD FM. No shadows, no gradients, no glow.
+///
+///   obsidian background  #090607
+///   deep crimson         #7A0C18   borders and quiet labels
+///   arterial red         #D91E2A   highlights, meters, selection background
+///   off-white            #F2EAE8   primary text
+///   rose                 #B48A8E   secondary values derived from red + off-white
+pub const ESC: str = "\u{1b}"
+
+pub const BG_HEX: str = "#090607"
+pub const CRIMSON_HEX: str = "#7A0C18"
+pub const RED_HEX: str = "#D91E2A"
+pub const OFFWHITE_HEX: str = "#F2EAE8"
+
+pub const RESET: str = "\u{1b}[0m"
+pub const BOLD: str = "\u{1b}[1m"
+pub const DIM: str = "\u{1b}[2m"
+pub const HOME: str = "\u{1b}[H"
+pub const CLEAR: str = "\u{1b}[2J"
+pub const HIDE_CURSOR: str = "\u{1b}[?25l"
+pub const SHOW_CURSOR: str = "\u{1b}[?25h"
+
+/// Backgrounds.
+pub const BG: str = "\u{1b}[48;2;9;6;7m"
+pub const BG_RED: str = "\u{1b}[48;2;217;30;42m"
+pub const BG_CRIMSON: str = "\u{1b}[48;2;122;12;24m"
+
+/// Foregrounds.
+pub const FG: str = "\u{1b}[38;2;242;234;232m"
+pub const FG_ROSE: str = "\u{1b}[38;2;180;138;142m"
+pub const FG_CRIMSON: str = "\u{1b}[38;2;122;12;24m"
+pub const FG_RED: str = "\u{1b}[38;2;217;30;42m"
+pub const FG_DARK: str = "\u{1b}[38;2;9;6;7m"
+
+/// Selected station row: arterial red background, obsidian text.
+pub const SELECTED: str = "\u{1b}[48;2;217;30;42m\u{1b}[38;2;9;6;7m\u{1b}[1m"
+
+/// Base style for ordinary panel content.
+pub const BASE: str = "\u{1b}[48;2;9;6;7m\u{1b}[38;2;242;234;232m"
+
+/// Status / badge colors.
+pub const BADGE_LIVE: str = "\u{1b}[48;2;217;30;42m\u{1b}[38;2;9;6;7m\u{1b}[1m"
+pub const BADGE_OFFLINE: str = "\u{1b}[48;2;122;12;24m\u{1b}[38;2;242;234;232m\u{1b}[1m"
+pub const BADGE_CACHED: str = "\u{1b}[48;2;60;40;42m\u{1b}[38;2;242;234;232m\u{1b}[1m"
+pub const BADGE_MUTED: str = "\u{1b}[48;2;122;12;24m\u{1b}[38;2;242;234;232m\u{1b}[1m"
+
+/// Theme palette (all ANSI sequences). Use presets or by_name().
+pub struct Theme {
+    pub name: str,
+    pub bg: str,
+    pub bg_accent: str,
+    pub bg_accent2: str,
+    pub fg: str,
+    pub fg_muted: str,
+    pub fg_border: str,
+    pub fg_accent: str,
+    pub fg_dark: str,
+    pub selected: str,
+    pub base: str,
+    pub badge_live: str,
+    pub badge_offline: str,
+    pub badge_cached: str,
+    pub badge_muted: str,
+    pub reset: str,
+    pub bold: str,
+    pub dim: str,
+    pub home: str,
+    pub clear: str,
+    pub hide_cursor: str,
+    pub show_cursor: str,
+}
+
+pub fn aurora() -> Theme {
+    Theme {
+        name: "aurora".clone(),
+        bg: BG.clone(),
+        bg_accent: BG_RED.clone(),
+        bg_accent2: BG_CRIMSON.clone(),
+        fg: FG.clone(),
+        fg_muted: FG_ROSE.clone(),
+        fg_border: FG_CRIMSON.clone(),
+        fg_accent: FG_RED.clone(),
+        fg_dark: FG_DARK.clone(),
+        selected: SELECTED.clone(),
+        base: BASE.clone(),
+        badge_live: BADGE_LIVE.clone(),
+        badge_offline: BADGE_OFFLINE.clone(),
+        badge_cached: BADGE_CACHED.clone(),
+        badge_muted: BADGE_MUTED.clone(),
+        reset: RESET.clone(),
+        bold: BOLD.clone(),
+        dim: DIM.clone(),
+        home: HOME.clone(),
+        clear: CLEAR.clone(),
+        hide_cursor: HIDE_CURSOR.clone(),
+        show_cursor: SHOW_CURSOR.clone(),
+    }
+}
+
+pub fn mono() -> Theme {
+    let bg = "\u{1b}[48;2;10;10;10m".clone()
+    let bg_accent = "\u{1b}[48;2;220;220;220m".clone()
+    let bg_accent2 = "\u{1b}[48;2;70;70;70m".clone()
+    let fg = "\u{1b}[38;2;235;235;235m".clone()
+    let fg_muted = "\u{1b}[38;2;170;170;170m".clone()
+    let fg_border = "\u{1b}[38;2;140;140;140m".clone()
+    let fg_accent = "\u{1b}[38;2;255;255;255m".clone()
+    let fg_dark = "\u{1b}[38;2;10;10;10m".clone()
+    Theme {
+        name: "mono".clone(),
+        bg: bg.clone(),
+        bg_accent: bg_accent.clone(),
+        bg_accent2: bg_accent2.clone(),
+        fg: fg.clone(),
+        fg_muted: fg_muted.clone(),
+        fg_border: fg_border.clone(),
+        fg_accent: fg_accent.clone(),
+        fg_dark: fg_dark.clone(),
+        selected: "\u{1b}[48;2;220;220;220m\u{1b}[38;2;10;10;10m\u{1b}[1m".clone(),
+        base: "\u{1b}[48;2;10;10;10m\u{1b}[38;2;235;235;235m".clone(),
+        badge_live: "\u{1b}[48;2;235;235;235m\u{1b}[38;2;10;10;10m\u{1b}[1m".clone(),
+        badge_offline: "\u{1b}[48;2;80;80;80m\u{1b}[38;2;240;240;240m\u{1b}[1m".clone(),
+        badge_cached: "\u{1b}[48;2;55;55;55m\u{1b}[38;2;230;230;230m\u{1b}[1m".clone(),
+        badge_muted: "\u{1b}[48;2;100;100;100m\u{1b}[38;2;250;250;250m\u{1b}[1m".clone(),
+        reset: RESET.clone(),
+        bold: BOLD.clone(),
+        dim: DIM.clone(),
+        home: HOME.clone(),
+        clear: CLEAR.clone(),
+        hide_cursor: HIDE_CURSOR.clone(),
+        show_cursor: SHOW_CURSOR.clone(),
+    }
+}
+
+pub fn high_contrast() -> Theme {
+    let bg = "\u{1b}[48;2;0;0;0m".clone()
+    let fg = "\u{1b}[38;2;255;255;255m".clone()
+    Theme {
+        name: "high_contrast".clone(),
+        bg: bg.clone(),
+        bg_accent: "\u{1b}[48;2;255;255;0m".clone(),
+        bg_accent2: "\u{1b}[48;2;0;180;255m".clone(),
+        fg: fg.clone(),
+        fg_muted: "\u{1b}[38;2;0;255;255m".clone(),
+        fg_border: "\u{1b}[38;2;255;255;0m".clone(),
+        fg_accent: "\u{1b}[38;2;255;255;0m".clone(),
+        fg_dark: "\u{1b}[38;2;0;0;0m".clone(),
+        selected: "\u{1b}[48;2;255;255;0m\u{1b}[38;2;0;0;0m\u{1b}[1m".clone(),
+        base: "\u{1b}[48;2;0;0;0m\u{1b}[38;2;255;255;255m".clone(),
+        badge_live: "\u{1b}[48;2;0;255;0m\u{1b}[38;2;0;0;0m\u{1b}[1m".clone(),
+        badge_offline: "\u{1b}[48;2;255;80;80m\u{1b}[38;2;0;0;0m\u{1b}[1m".clone(),
+        badge_cached: "\u{1b}[48;2;0;180;255m\u{1b}[38;2;0;0;0m\u{1b}[1m".clone(),
+        badge_muted: "\u{1b}[48;2;255;0;255m\u{1b}[38;2;0;0;0m\u{1b}[1m".clone(),
+        reset: RESET.clone(),
+        bold: BOLD.clone(),
+        dim: DIM.clone(),
+        home: HOME.clone(),
+        clear: CLEAR.clone(),
+        hide_cursor: HIDE_CURSOR.clone(),
+        show_cursor: SHOW_CURSOR.clone(),
+    }
+}
+
+pub fn by_name(name: str) -> Theme {
+    if name == "mono" { return mono() }
+    if name == "high_contrast" || name == "high-contrast" || name == "hc" { return high_contrast() }
+    aurora()
+}
+
+pub fn theme_name_normalized(name: str) -> str {
+    if name == "mono" { return "mono".clone() }
+    if name == "high_contrast" || name == "high-contrast" || name == "hc" { return "high_contrast".clone() }
+    "aurora".clone()
+}
+
+pub fn cycle_name(name: str) -> str {
+    let n = theme_name_normalized(name)
+    if n == "aurora" { return "mono".clone() }
+    if n == "mono" { return "high_contrast".clone() }
+    "aurora".clone()
+}
+
+pub fn badge_for_status(state: blood_fm.audio.PlaybackState, muted: bool, offline: bool) -> str {
+    let t = aurora()
+    badge_for_status_theme(t, state, muted, offline)
+}
+
+pub fn badge_for_status_theme(t: Theme, state: blood_fm.audio.PlaybackState, muted: bool, offline: bool) -> str {
+    if muted { return t.badge_muted.clone() }
+    if offline { return t.badge_offline.clone() }
+    match state {
+        blood_fm.audio.PlaybackState.Streaming => t.badge_live.clone(),
+        blood_fm.audio.PlaybackState.Connecting => t.badge_cached.clone(),
+        blood_fm.audio.PlaybackState.Buffering => t.badge_cached.clone(),
+        blood_fm.audio.PlaybackState.Reconnecting => t.badge_cached.clone(),
+        blood_fm.audio.PlaybackState.Error => t.badge_offline.clone(),
+        blood_fm.audio.PlaybackState.Stopped => t.badge_cached.clone(),
+    }
+}
+
+pub fn status_badge_text(state: blood_fm.audio.PlaybackState, muted: bool, offline: bool) -> str {
+    status_badge_text_with_cache(state, muted, offline, 0u64)
+}
+
+pub fn status_badge_text_with_cache(state: blood_fm.audio.PlaybackState, muted: bool, offline: bool, cache_age_ms: u64) -> str {
+    if muted { return " MUTED ".clone() }
+    if offline {
+        if cache_age_ms > 0u64 {
+            let age = fmt_cache_age(cache_age_ms)
+            return " CACHED $age ".clone()
+        }
+        return " OFFLINE ".clone()
+    }
+    match state {
+        blood_fm.audio.PlaybackState.Stopped => " STOPPED ".clone(),
+        blood_fm.audio.PlaybackState.Connecting => " CONNECTING ".clone(),
+        blood_fm.audio.PlaybackState.Buffering => " BUFFERING ".clone(),
+        blood_fm.audio.PlaybackState.Streaming => " LIVE ".clone(),
+        blood_fm.audio.PlaybackState.Error => " ERROR ".clone(),
+        blood_fm.audio.PlaybackState.Reconnecting => " RECONNECTING ".clone(),
+    }
+}
+
+pub fn fmt_cache_age(ms: u64) -> str {
+    let sec = ms / 1000u64
+    if sec < 60u64 { return "${sec}s".clone() }
+    let min = sec / 60u64
+    if min < 60u64 { return "${min}m".clone() }
+    let hr = min / 60u64
+    if hr < 48u64 { return "${hr}h".clone() }
+    let days = hr / 24u64
+    "${days}d".clone()
+}
+
+/// Cursor-addressing sequence for a 0-based row.
+pub fn move_to(row: u32, col: u32) -> str {
+    "\u{1b}[${row + 1u32};${col + 1u32}H".clone()
+}
+
+/// Runtime 24-bit foreground sequence for callers that need a custom blend.
+pub fn fg(r: u8, g: u8, b: u8) -> str {
+    "\u{1b}[38;2;$r;$g;${b}m".clone()
+}
+
+/// Runtime 24-bit background sequence.
+pub fn bg(r: u8, g: u8, b: u8) -> str {
+    "\u{1b}[48;2;$r;$g;${b}m".clone()
+}

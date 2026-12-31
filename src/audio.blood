@@ -1,0 +1,860 @@
+namespace blood_fm.audio
+
+/// High-level transport state shown in the top bar and now-playing pane.
+@derive(std.Eq, Copy)
+pub enum PlaybackState {
+    Stopped,
+    Connecting,
+    Buffering,
+    Streaming,
+    Error,
+    Reconnecting,
+}
+
+/// Simple EQ preset applied through mpv's `af` filter chain.
+@derive(std.Eq, Copy)
+pub enum EqPreset {
+    Flat,
+    Voice,
+    Bass,
+    Treble,
+}
+
+/// Events surfaced by one [[poll]] call so the app can update state and the log pane.
+pub enum Update {
+    State { state: PlaybackState },
+    Metadata { title: str },
+    MediaTitle { title: str },
+    Codec { codec: str },
+    Params { samplerate: u64, channels: str },
+    Bitrate { bps: u64 },
+    Buffer { health: u64 },
+    Notice { message: str },
+    Error { message: str },
+}
+
+/// Supervised mpv process controlled over JSON IPC on a Unix socket.
+///
+/// The engine owns two linear resources (`child` and `fd`), so [[close]] must be called on
+/// every exit path. `fd` is set to non-blocking mode so [[poll]] never stalls the UI loop.
+pub struct AudioEngine {
+    pub socket_path: str,
+    pub child: Option<std.sys.IoChild>,
+    pub fd: Option<std.os.Fd>,
+    pub rx: std.bytes.Bytes,
+    pub next_id: u64,
+    pub state: PlaybackState,
+    pub connected: bool,
+    pub want_play: bool,
+    pub engine_failed: bool,
+    pub pending_load: bool,
+    pub current_url: str,
+    pub volume: u64,
+    pub muted: bool,
+    pub media_title: str,
+    pub icy_title: str,
+    pub codec: str,
+    pub bitrate_bps: u64,
+    pub samplerate: u64,
+    pub channels: str,
+    pub buffer_health: u64,
+    pub paused_for_cache: bool,
+    pub connect_deadline_ms: u64,
+    pub child_pid: u32,
+    pub recording: bool,
+    pub record_path: str,
+    pub eq_preset: EqPreset,
+}
+
+/// Create the engine and spawn mpv with its dedicated IPC socket.
+pub fn create(socket_path: str, now_ms: u64) -> AudioEngine needs { std.sys.Process } {
+    let engine = AudioEngine {
+        socket_path: socket_path.clone(),
+        child: Option.None,
+        fd: Option.None,
+        rx: std.bytes.Bytes.with_capacity(8192u64),
+        next_id: 0u64,
+        state: PlaybackState.Stopped,
+        connected: false,
+        want_play: false,
+        engine_failed: false,
+        pending_load: false,
+        current_url: "".clone(),
+        volume: 75u64,
+        muted: false,
+        media_title: "".clone(),
+        icy_title: "".clone(),
+        codec: "".clone(),
+        bitrate_bps: 0u64,
+        samplerate: 0u64,
+        channels: "".clone(),
+        buffer_health: 0u64,
+        paused_for_cache: false,
+        connect_deadline_ms: now_ms,
+        child_pid: 0u32,
+        recording: false,
+        record_path: "".clone(),
+        eq_preset: EqPreset.Flat,
+    }
+    engine
+}
+
+/// Human label for a state, matching the top-bar vocabulary.
+pub fn state_label(s: PlaybackState) -> str {
+    match s {
+        PlaybackState.Stopped => "STOPPED",
+        PlaybackState.Connecting => "CONNECTING",
+        PlaybackState.Buffering => "BUFFERING",
+        PlaybackState.Streaming => "STREAMING",
+        PlaybackState.Error => "ERR",
+        PlaybackState.Reconnecting => "RECONNECTING",
+    }
+}
+
+/// True when the engine is actively playing/trying to play or owns a live backend.
+pub fn is_active(e: AudioEngine) -> bool {
+    e.want_play || e.connected || e.child is .Some(_)
+}
+
+/// Current public playback state.
+pub fn current_state(e: AudioEngine) -> PlaybackState {
+    e.state
+}
+
+/// True when the last known state is an error.
+pub fn is_error_state(e: AudioEngine) -> bool {
+    e.state == PlaybackState.Error || e.engine_failed
+}
+
+/// PID of the supervised mpv child (0 when none).
+pub fn child_pid_of(e: AudioEngine) -> u32 {
+    e.child_pid
+}
+
+/// True when a child process handle is currently owned.
+pub fn has_child(e: AudioEngine) -> bool {
+    e.child is .Some(_)
+}
+
+/// Best-effort liveness: child handle exists and engine has not latched a fatal failure.
+pub fn is_child_alive(e: AudioEngine) -> bool {
+    (e.child is .Some(_)) && !e.engine_failed
+}
+
+/// True when the IPC socket is connected.
+pub fn ipc_connected(e: AudioEngine) -> bool {
+    e.connected
+}
+
+/// Begin (or restart) playback of `url`. If the IPC channel is ready the loadfile command is
+/// sent immediately; otherwise [[poll]] connects and sends it once mpv exposes its socket.
+pub fn play(mut e: AudioEngine, url: str, now_ms: u64, reconnecting: bool) needs { std.sys.Process, std.os.Libc } {
+    e.current_url = url.clone()
+    e.want_play = true
+    e.pending_load = false
+    e.media_title = "".clone()
+    e.icy_title = "".clone()
+    e.codec = "".clone()
+    e.bitrate_bps = 0u64
+    e.samplerate = 0u64
+    e.channels = "".clone()
+    e.buffer_health = 0u64
+    e.paused_for_cache = false
+    e.engine_failed = false
+    // Clear stale IPC receive buffer on a fresh play request.
+    e.rx.clear()
+    e.state = if reconnecting { PlaybackState.Reconnecting } else { PlaybackState.Connecting }
+    e.connect_deadline_ms = now_ms + 5_000u64
+    if e.connected {
+        // Keep output settings in sync on every (re)play.
+        apply_volume(mut e)
+        apply_mute(mut e)
+        apply_eq_preset(mut e)
+        if e.recording {
+            apply_recording(mut e)
+        }
+        send_loadfile(mut e)
+    } else {
+        e.pending_load = true
+    }
+}
+
+/// Stop playback but keep mpv alive for the next tune.
+pub fn stop_playback(mut e: AudioEngine) needs { std.os.Libc } {
+    e.want_play = false
+    e.pending_load = false
+    e.paused_for_cache = false
+    e.buffer_health = 0u64
+    e.current_url = "".clone()
+    if e.connected {
+        // Stop recording before/with stop to avoid dangling writes.
+        if e.recording {
+            send_line(mut e, "{\"command\":[\"set_property\",\"stream-record\",\"\"]}\n")
+        }
+        send_line(mut e, "{\"command\":[\"stop\"]}\n")
+    }
+    e.recording = false
+    e.state = PlaybackState.Stopped
+}
+
+/// Change volume (clamped to 0..=100) and tell mpv.
+pub fn set_volume(mut e: AudioEngine, volume: u64) needs { std.os.Libc } {
+    e.volume = if volume > 100u64 { 100u64 } else { volume }
+    if e.connected {
+        send_line(mut e, "{\"command\":[\"set_property\",\"volume\",${e.volume}]}\n")
+    }
+}
+
+/// Mute or unmute the stream without stopping it.
+pub fn set_muted(mut e: AudioEngine, muted: bool) needs { std.os.Libc } {
+    e.muted = muted
+    if e.connected {
+        let flag = if muted { "true" } else { "false" }
+        send_line(mut e, "{\"command\":[\"set_property\",\"mute\",$flag]}\n")
+    }
+}
+
+/// Push current volume/mute settings to mpv if connected.
+pub fn sync_settings(mut e: AudioEngine) needs { std.os.Libc } {
+    if e.connected {
+        apply_volume(mut e)
+        apply_mute(mut e)
+        apply_eq_preset(mut e)
+        apply_recording(mut e)
+    }
+}
+
+/// Human label for an EQ preset.
+pub fn eq_preset_label(p: EqPreset) -> str {
+    match p {
+        EqPreset.Flat => "Flat",
+        EqPreset.Voice => "Voice",
+        EqPreset.Bass => "Bass",
+        EqPreset.Treble => "Treble",
+    }
+}
+
+/// mpv `af` filter string for a preset. `Flat` clears filters.
+pub fn eq_preset_filter(p: EqPreset) -> str {
+    match p {
+        EqPreset.Flat => "anull".clone(),
+        // Gentle speech presence lift with low/high cut.
+        EqPreset.Voice => "lavfi=[highpass=f=120,lowpass=f=9000,equalizer=f=3000:t=q:w=1:g=4]".clone(),
+        // Low-shelf style boost via bass filter.
+        EqPreset.Bass => "lavfi=[bass=g=6:f=110:w=0.7]".clone(),
+        // High-shelf style boost for clarity.
+        EqPreset.Treble => "lavfi=[treble=g=6:f=3500:w=0.7]".clone(),
+    }
+}
+
+/// Set the active EQ preset and apply it to mpv.
+pub fn set_eq_preset(mut e: AudioEngine, preset: EqPreset) needs { std.os.Libc } {
+    e.eq_preset = preset
+    if e.connected {
+        apply_eq_preset(mut e)
+    }
+}
+
+/// Apply the currently selected EQ preset via mpv `af`.
+pub fn apply_eq_preset(mut e: AudioEngine) needs { std.os.Libc } {
+    let filter = eq_preset_filter(e.eq_preset)
+    let escaped = json_escape(filter)
+    send_line(mut e, "{\"command\":[\"set_property\",\"af\",\"$escaped\"]}\n")
+}
+
+/// True when stream recording is currently enabled.
+pub fn is_recording(e: AudioEngine) -> bool {
+    e.recording
+}
+
+/// Current recording destination path (empty when none configured).
+pub fn record_path(e: AudioEngine) -> str {
+    e.record_path.clone()
+}
+
+/// Set the destination path for stream recording. Does not start recording.
+pub fn set_record_path(mut e: AudioEngine, path: str) {
+    e.record_path = path.clone()
+}
+
+/// Start recording the current stream to `e.record_path`.
+/// No-op when no path is configured or IPC is not connected.
+pub fn start_recording(mut e: AudioEngine) needs { std.os.Libc } {
+    if e.record_path.len() == 0u64 {
+        return
+    }
+    e.recording = true
+    if e.connected {
+        apply_recording(mut e)
+    }
+}
+
+/// Stop recording (keeps the configured path for future toggles).
+pub fn stop_recording(mut e: AudioEngine) needs { std.os.Libc } {
+    e.recording = false
+    if e.connected {
+        send_line(mut e, "{\"command\":[\"set_property\",\"stream-record\",\"\"]}\n")
+    }
+}
+
+/// Toggle recording on/off. Returns the new recording state.
+pub fn toggle_recording(mut e: AudioEngine) -> bool needs { std.os.Libc } {
+    if e.recording {
+        stop_recording(mut e)
+        false
+    } else {
+        start_recording(mut e)
+        e.recording
+    }
+}
+
+/// Apply current recording state to mpv.
+fn apply_recording(mut e: AudioEngine) needs { std.os.Libc } {
+    if e.recording && e.record_path.len() > 0u64 {
+        let escaped = json_escape(e.record_path)
+        send_line(mut e, "{\"command\":[\"set_property\",\"stream-record\",\"$escaped\"]}\n")
+    } else if !e.recording {
+        send_line(mut e, "{\"command\":[\"set_property\",\"stream-record\",\"\"]}\n")
+    }
+}
+
+/// Seek by `seconds` relative to current position. Safe no-op when not connected/playing.
+pub fn seek_seconds(mut e: AudioEngine, seconds: i64) needs { std.os.Libc } {
+    if !e.connected || !e.want_play {
+        return
+    }
+    // mpv seek command: ["seek", <seconds>, "relative"]
+    send_line(mut e, "{\"command\":[\"seek\",$seconds,\"relative\"]}\n")
+}
+
+/// Spawn the mpv child. Failures latch `engine_failed` until the next [[play]].
+fn spawn_child(mut e: AudioEngine, now_ms: u64, mut updates: Vec<Update>) needs { std.sys.Process } {
+    let cmd = std.sys.command("mpv")
+    cmd.args.push("--no-config")
+    cmd.args.push("--no-video")
+    cmd.args.push("--idle=yes")
+    cmd.args.push("--force-window=no")
+    cmd.args.push("--really-quiet")
+    cmd.args.push("--input-ipc-server=${e.socket_path}")
+    cmd.args.push("--volume=${e.volume}")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        Option.Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        _ => Option.None,
+    }
+    match spawned {
+        .Some(ch) => {
+            e.child_pid = ch.pid()
+            let old: Option<std.sys.IoChild> = std.mem.replace(mut e.child, Option.Some(ch))
+            match move old {
+                .Some(prev) => prev.abort(),
+                .None => {},
+            }
+            e.connect_deadline_ms = now_ms + 5_000u64
+        },
+        .None => {
+            e.engine_failed = true
+            e.state = PlaybackState.Error
+            updates.push(Update.State { state: PlaybackState.Error })
+            updates.push(Update.Error { message: "mpv not found or failed to start".clone() })
+        },
+    }
+}
+
+fn stop_child(mut e: AudioEngine) needs { std.sys.Process } {
+    let taken: Option<std.sys.IoChild> = std.mem.take(mut e.child)
+    match move taken {
+        .Some(ch) => ch.abort(),
+        .None => {},
+    }
+    e.child_pid = 0u32
+}
+
+fn drop_fd(mut e: AudioEngine) needs { std.os.Libc } {
+    let taken: Option<std.os.Fd> = std.mem.take(mut e.fd)
+    match move taken {
+        .Some(f) => std.os.close_quiet(move f),
+        .None => {},
+    }
+    e.connected = false
+}
+
+fn try_connect(mut e: AudioEngine, now_ms: u64, mut updates: Vec<Update>) needs { std.os.Libc, std.sys.Process } {
+    let linked: Option<std.os.Fd> = try {
+        Option.Some(std.os.unix_connect(e.socket_path)?)
+    } catch {
+        _ => Option.None,
+    }
+    match linked {
+        .Some(f) => {
+            let nb_ok = try {
+                std.os.set_nonblocking(f)?
+                true
+            } catch {
+                _ => false,
+            }
+            if !nb_ok {
+                std.os.close_quiet(move f)
+                e.engine_failed = true
+                e.state = PlaybackState.Error
+                updates.push(Update.State { state: PlaybackState.Error })
+                updates.push(Update.Error { message: "failed to configure mpv IPC socket".clone() })
+                return
+            }
+            let oldfd: Option<std.os.Fd> = std.mem.replace(mut e.fd, Option.Some(f))
+            match move oldfd {
+                .Some(prev) => std.os.close_quiet(move prev),
+                .None => {},
+            }
+            e.connected = true
+            e.engine_failed = false
+            e.rx.clear()
+            updates.push(Update.Notice { message: "mpv IPC connected".clone() })
+            observe_all(mut e)
+            apply_volume(mut e)
+            apply_mute(mut e)
+            apply_eq_preset(mut e)
+            apply_recording(mut e)
+            if e.pending_load { send_loadfile(mut e) }
+        },
+        .None => {
+            if now_ms > e.connect_deadline_ms {
+                drop_fd(mut e)
+                stop_child(mut e)
+                e.engine_failed = true
+                e.state = PlaybackState.Error
+                updates.push(Update.State { state: PlaybackState.Error })
+                updates.push(Update.Error { message: "could not reach mpv control socket".clone() })
+            }
+        },
+    }
+}
+
+fn apply_volume(mut e: AudioEngine) needs { std.os.Libc } {
+    send_line(mut e, "{\"command\":[\"set_property\",\"volume\",${e.volume}]}\n")
+}
+
+fn apply_mute(mut e: AudioEngine) needs { std.os.Libc } {
+    let flag = if e.muted { "true" } else { "false" }
+    send_line(mut e, "{\"command\":[\"set_property\",\"mute\",$flag]}\n")
+}
+
+fn observe_all(mut e: AudioEngine) needs { std.os.Libc } {
+    observe(mut e, "metadata")
+    observe(mut e, "media-title")
+    observe(mut e, "audio-params")
+    observe(mut e, "audio-codec-name")
+    observe(mut e, "audio-bitrate")
+    observe(mut e, "cache-buffering-state")
+    observe(mut e, "paused-for-cache")
+    observe(mut e, "demuxer-cache-state")
+    observe(mut e, "core-idle")
+    observe(mut e, "idle-active")
+    observe(mut e, "path")
+    observe(mut e, "volume")
+    observe(mut e, "mute")
+}
+
+fn observe(mut e: AudioEngine, prop: str) needs { std.os.Libc } {
+    e.next_id = e.next_id + 1u64
+    send_line(mut e, "{\"command\":[\"observe_property\",${e.next_id},\"$prop\"]}\n")
+}
+
+fn send_loadfile(mut e: AudioEngine) needs { std.os.Libc } {
+    e.pending_load = false
+    if e.current_url.len() == 0u64 { return }
+    let escaped = json_escape(e.current_url)
+    send_line(mut e, "{\"command\":[\"loadfile\",\"$escaped\",\"replace\"]}\n")
+    e.state = if e.state == PlaybackState.Reconnecting { PlaybackState.Reconnecting } else { PlaybackState.Connecting }
+}
+
+fn send_line(mut e: AudioEngine, line: str) needs { std.os.Libc } {
+    let taken: Option<std.os.Fd> = std.mem.take(mut e.fd)
+    match move taken {
+        .Some(f) => {
+            let bytes = std.bytes.of_str(line)
+            let ok = try {
+                std.os.write_all(f, bytes.view_of())?
+                true
+            } catch {
+                _ => false,
+            }
+            if ok {
+                let old: Option<std.os.Fd> = std.mem.replace(mut e.fd, Option.Some(f))
+                match move old {
+                    .Some(leftover) => std.os.close_quiet(move leftover),
+                    .None => {},
+                }
+            } else {
+                // Broken IPC socket: close it and mark disconnected so poll can recover.
+                std.os.close_quiet(move f)
+                e.connected = false
+                e.rx.clear()
+                e.pending_load = e.want_play && e.current_url.len() > 0u64
+            }
+        },
+        .None => {
+            e.connected = false
+        },
+    }
+}
+
+fn json_escape(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len() + 16u64)
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            // Drop other control bytes; they are never valid in a stream URL.
+        } else if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push_str_range(s, i, 1u64)
+        }
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+/// Poll mpv: spawn/connect as needed, drain IPC lines, return app-facing updates.
+pub fn poll(mut e: AudioEngine, now_ms: u64) -> Vec<Update> needs { std.sys.Process, std.os.Libc } {
+    let updates = Vec.new<Update>()
+    if e.want_play && !e.connected && !e.engine_failed && e.child is .None {
+        spawn_child(mut e, now_ms, mut updates)
+    }
+    if e.want_play && !e.connected && !e.engine_failed && e.child is .Some(_) {
+        // If a previous IPC socket broke, give reconnect a fresh deadline.
+        if e.pending_load && now_ms > e.connect_deadline_ms {
+            e.connect_deadline_ms = now_ms + 2_000u64
+        }
+        try_connect(mut e, now_ms, mut updates)
+    }
+    if e.connected && e.fd is .Some(_) {
+        drain_ipc(mut e, mut updates)
+    }
+    updates
+}
+
+fn drain_ipc(mut e: AudioEngine, mut updates: Vec<Update>) needs { std.os.Libc, std.sys.Process } {
+    let taken: Option<std.os.Fd> = std.mem.take(mut e.fd)
+    match move taken {
+        .Some(fd) => {
+            let eof = false
+            let chunk: [u8; 4096] = [0u8; 4096]
+            let looping = true
+            while looping {
+                let got: Option<u64> = try {
+                    Option.Some(fd.read(mut chunk)?)
+                } catch {
+                    _ => Option.None,
+                }
+                match got {
+                    .Some(n) => {
+                        if n == 0u64 {
+                            eof = true
+                            looping = false
+                        } else {
+                            e.rx.push_bytes(chunk[0..n])
+                            // Prevent unbounded growth on malformed IPC stream.
+                            if e.rx.view_of().len() > 65536u64 {
+                                e.rx.clear()
+                            }
+                            if n < 4096u64 { looping = false }
+                        }
+                    },
+                    .None => { looping = false },
+                }
+            }
+            if eof {
+                std.os.close_quiet(move fd)
+                e.connected = false
+                e.rx.clear()
+                stop_child(mut e)
+                e.state = PlaybackState.Error
+                updates.push(Update.State { state: PlaybackState.Error })
+                updates.push(Update.Error { message: "audio engine exited unexpectedly".clone() })
+                // The next play() will spawn a fresh mpv.
+                e.engine_failed = false
+                e.want_play = false
+                e.pending_load = false
+                e.recording = false
+            } else {
+                let oldfd: Option<std.os.Fd> = std.mem.replace(mut e.fd, Option.Some(fd))
+                match move oldfd {
+                    .Some(prev) => std.os.close_quiet(move prev),
+                    .None => {},
+                }
+                process_lines(mut e, mut updates)
+            }
+        },
+        .None => {},
+    }
+}
+
+fn process_lines(mut e: AudioEngine, mut updates: Vec<Update>) {
+    let lines = Vec.new<str>()
+    let consumed = 0u64
+    let view = e.rx.view_of()
+    let i = 0u64
+    while i < view.len() {
+        if view[i] == 10u8 {
+            let raw = view[consumed..i]
+            let decoded = std.text.from_utf8_lossy(raw)
+            let trimmed = std.text.trim(decoded)
+            if trimmed.len() > 0u64 {
+                lines.push(trimmed)
+            }
+            consumed = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if consumed > 0u64 {
+        let remaining = Vec.new<u8>()
+        let j = consumed
+        while j < view.len() {
+            remaining.push(view[j])
+            j = j + 1u64
+        }
+        e.rx.clear()
+        if remaining.len() > 0u64 {
+            e.rx.push_bytes(remaining.view_of())
+        }
+    }
+    for line in lines {
+        handle_line(mut e, line, mut updates)
+    }
+}
+
+fn set_state(mut e: AudioEngine, state: PlaybackState, mut updates: Vec<Update>) {
+    if e.state != state {
+        e.state = state
+        updates.push(Update.State { state: state })
+    }
+}
+
+fn data_cursor(c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try {
+        c.get_field("data")?
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn handle_line(mut e: AudioEngine, line: str, mut updates: Vec<Update>) {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let event = try { c.str_or("event", "")? } catch { _ => "".clone() }
+    if event.len() == 0u64 { return }
+
+    if event == "file-loaded" {
+        set_state(mut e, PlaybackState.Buffering, mut updates)
+        updates.push(Update.Notice { message: "Stream connected; buffering".clone() })
+    } else if event == "playback-restart" {
+        e.paused_for_cache = false
+        set_state(mut e, PlaybackState.Streaming, mut updates)
+        updates.push(Update.Notice { message: "Playback started".clone() })
+    } else if event == "end-file" {
+        let reason = try { c.str_or("reason", "")? } catch { _ => "".clone() }
+        if reason == "error" {
+            let detail = try { c.str_or("error", "stream error")? } catch { _ => "stream error".clone() }
+            set_state(mut e, PlaybackState.Error, mut updates)
+            updates.push(Update.Error { message: "Stream error: $detail".clone() })
+        } else if reason == "eof" {
+            if e.want_play {
+                set_state(mut e, PlaybackState.Error, mut updates)
+                updates.push(Update.Error { message: "Stream ended unexpectedly (EOF)".clone() })
+            }
+        }
+    } else if event == "shutdown" {
+        set_state(mut e, PlaybackState.Stopped, mut updates)
+    } else if event == "property-change" {
+        let name = try { c.str_or("name", "")? } catch { _ => "".clone() }
+        if name == "paused-for-cache" {
+            let data = data_cursor(c)
+            let paused = match data {
+                .Some(d) => try { d.as_bool()? } catch { _ => false },
+                .None => false,
+            }
+            let changed = paused != e.paused_for_cache
+            e.paused_for_cache = paused
+            if paused {
+                set_state(mut e, PlaybackState.Buffering, mut updates)
+                if changed { updates.push(Update.Notice { message: "Buffering…".clone() }) }
+            } else if e.state == PlaybackState.Buffering || e.state == PlaybackState.Streaming {
+                set_state(mut e, PlaybackState.Streaming, mut updates)
+                if changed { updates.push(Update.Notice { message: "Buffer recovered; streaming".clone() }) }
+            }
+        } else {
+            let data = data_cursor(c)
+            match data {
+                .Some(d) => handle_property(mut e, name, d, mut updates),
+                .None => {},
+            }
+        }
+    }
+}
+
+fn handle_property(mut e: AudioEngine, name: str, d: std.json.Cursor, mut updates: Vec<Update>) {
+    if name == "metadata" {
+        let parsed = parse_metadata(d)
+        let (stream_title, fallback_title) = parsed
+        let title = if stream_title.len() > 0u64 { stream_title } else { fallback_title }
+        if title.len() > 0u64 && title != e.icy_title {
+            e.icy_title = title.clone()
+            updates.push(Update.Metadata { title: title })
+        }
+    } else if name == "media-title" {
+        let title = try { d.as_str()? } catch { _ => return }
+        if title.len() > 0u64 && title != e.media_title {
+            e.media_title = title.clone()
+            updates.push(Update.MediaTitle { title: title })
+        }
+    } else if name == "audio-codec-name" {
+        let codec = try { d.as_str()? } catch { _ => return }
+        if codec.len() > 0u64 && codec != e.codec {
+            e.codec = codec.clone()
+            updates.push(Update.Codec { codec: codec })
+        }
+    } else if name == "audio-bitrate" {
+        let bps = try { d.as_u64()? } catch { _ => return }
+        if bps != e.bitrate_bps {
+            e.bitrate_bps = bps
+            updates.push(Update.Bitrate { bps: bps })
+        }
+    } else if name == "audio-params" {
+        let sr = try { d.u64_or("samplerate", 0u64)? } catch { _ => 0u64 }
+        let ch = try { d.str_or("channels", "")? } catch { _ => "".clone() }
+        if sr != e.samplerate || ch != e.channels {
+            e.samplerate = sr
+            e.channels = ch.clone()
+            updates.push(Update.Params { samplerate: sr, channels: ch })
+        }
+    } else if name == "cache-buffering-state" {
+        let pct = try { d.as_u64()? } catch { _ => return }
+        let clamped = if pct > 100u64 { 100u64 } else { pct }
+        if clamped > 0u64 && clamped != e.buffer_health {
+            e.buffer_health = clamped
+            updates.push(Update.Buffer { health: clamped })
+        }
+    } else if name == "demuxer-cache-state" {
+        let secs = try { d.f64_or("cache-duration", 0.0)? } catch { _ => 0.0 }
+        let health = cache_health(secs)
+        if health > 0u64 && health != e.buffer_health {
+            e.buffer_health = health
+            updates.push(Update.Buffer { health: health })
+        }
+    }
+}
+
+/// Translate demuxer cache seconds into a 0..=100 buffer health reading (8 s target).
+pub fn cache_health(seconds: f64) -> u64 {
+    if seconds <= 0.0 { return 0u64 }
+    let pct = std.f64.round(seconds * 100.0 / 8.0)
+    if pct <= 0.0 { 1u64 } else if pct >= 100.0 { 100u64 } else { pct.to_u64() }
+}
+
+/// Extract (StreamTitle/icy-title, Artist - Title) from an mpv metadata object.
+fn parse_metadata(obj: std.json.Cursor) -> (str, str) {
+    let stream_title = "".clone()
+    let title = "".clone()
+    let artist = "".clone()
+    let cur = obj
+    let done = false
+    while !done {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            _ => Option.None,
+        }
+        match next {
+            .Some(field) => {
+                let key = std.text.lower(std.text.from_utf8_lossy(field.key_raw))
+                let val = try { field.value.as_str()? } catch { _ => continue }
+                if key == "streamtitle" || key == "icy-title" {
+                    if stream_title.len() == 0u64 { stream_title = val }
+                } else if key == "title" {
+                    if title.len() == 0u64 { title = val }
+                } else if key == "artist" {
+                    if artist.len() == 0u64 { artist = val }
+                }
+            },
+            .None => { done = true },
+        }
+    }
+    if stream_title.len() > 0u64 {
+        (stream_title, "".clone())
+    } else if title.len() > 0u64 && artist.len() > 0u64 {
+        ("".clone(), "$artist - $title".clone())
+    } else if title.len() > 0u64 {
+        ("".clone(), title)
+    } else {
+        ("".clone(), "".clone())
+    }
+}
+
+/// Gracefully stop mpv (IPC `quit`, brief wait), then guarantee the process group is gone and
+/// the IPC socket is unlinked. Always call this before the process exits.
+pub fn close(move e: AudioEngine) needs { std.sys.Process, std.os.Libc } {
+    if e.connected {
+        send_line(mut e, "{\"command\":[\"quit\"]}\n")
+    }
+    drop_fd(mut e)
+    let taken: Option<std.sys.IoChild> = std.mem.take(mut e.child)
+    match move taken {
+        .Some(ch) => {
+            let _: Option<std.sys.Exit> = try { ch.wait_within(350_000_000u64)? } catch { _ => Option.None }
+            ch.abort()
+        },
+        .None => {},
+    }
+    let sock = e.socket_path.clone()
+    // consume linear engine by destructuring
+    let AudioEngine {
+        socket_path: _sp,
+        child: child2,
+        fd: fd2,
+        rx: _rx,
+        next_id: _,
+        state: _,
+        connected: _,
+        want_play: _,
+        engine_failed: _,
+        pending_load: _,
+        current_url: _,
+        volume: _,
+        muted: _,
+        media_title: _,
+        icy_title: _,
+        codec: _,
+        bitrate_bps: _,
+        samplerate: _,
+        channels: _,
+        buffer_health: _,
+        paused_for_cache: _,
+        connect_deadline_ms: _,
+        child_pid: _,
+        recording: _,
+        record_path: _,
+        eq_preset: _,
+    } = e
+    match move child2 { .Some(c) => c.abort(), .None => {} }
+    match move fd2 { .Some(f) => std.os.close_quiet(move f), .None => {} }
+    std.os.unlink_quiet(sock)
+}

@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BLOOD FM — Aurora | Terminal Internet Radio in Blood</title>
+  <meta name="description" content="BLOOD FM is a Linux terminal internet radio player written in Blood. Aurora v0.1.0 — real Radio Browser stations, mpv playback, SQLite, a blood-red TUI." />
+  <meta property="og:title" content="BLOOD FM — Aurora" />
+  <meta property="og:description" content="A Linux terminal internet radio player written in Blood. Real stations. Real audio. Blood-red TUI." />
+  <meta name="theme-color" content="#090607" />
+  <link rel="icon" href="./web/favicon.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="bg-grid"></div>
+  <div class="glow glow-a"></div>
+  <div class="glow glow-b"></div>
+
+  <header class="site-header">
+    <a class="brand" href="#top">
+      <span class="brand-mark">◉</span>
+      <span class="brand-name">BLOOD FM</span>
+      <span class="brand-tag">AURORA v0.1.0</span>
+    </a>
+    <nav class="nav">
+      <a href="#features">Features</a>
+      <a href="#preview">Preview</a>
+      <a href="#install">Install</a>
+      <a href="#video">Video</a>
+      <a href="https://github.com/turkananation/BloodFM" target="_blank" rel="noreferrer">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <p class="eyebrow">LINUX TERMINAL INTERNET RADIO • WRITTEN IN BLOOD</p>
+      <h1>
+        <span class="hero-blood">BLOOD</span> FM
+        <span class="hero-sub">A radio that lives in your terminal.</span>
+      </h1>
+      <p class="hero-lead">
+        Real stations from Radio Browser. Real audio through <code>mpv</code>. Local favorites, history, and cache in SQLite.
+        A blood-red 3-column TUI built in <strong>Blood</strong> — fast, sharp, and unapologetically terminal-native.
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#install">Get started</a>
+        <a class="btn btn-ghost" href="https://github.com/turkananation/BloodFM" target="_blank" rel="noreferrer">View source</a>
+      </div>
+      <div class="hero-meta">
+        <div class="meta-pill"><span class="dot"></span>Aurora v0.1.0</div>
+        <div class="meta-pill">Blood 0.0.28</div>
+        <div class="meta-pill">Linux TUI</div>
+        <div class="meta-pill">mpv + Radio Browser</div>
+      </div>
+    </section>
+
+    <section class="preview" id="preview">
+      <div class="section-head">
+        <p class="eyebrow">THE INTERFACE</p>
+        <h2>Blood-red. Terminal-native. <span class="muted">Beautiful by default.</span></h2>
+      </div>
+      <div class="terminal-window">
+        <div class="terminal-chrome">
+          <div class="dots"><span></span><span></span><span></span></div>
+          <div class="terminal-title">blood_fm — AURORA v0.1.0</div>
+          <div class="terminal-badge">LIVE TUI</div>
+        </div>
+        <div class="terminal-body">
+<pre class="tui"><span class="t-dim">┌─</span><span class="t-red">[ AURORA v0.1.0 - BLOOD FM - STREAMING ]</span><span class="t-dim">──────────────────────── CPU ███░░ 32%  BFR 86%  UTC 13:00  16:00 ─┐</span>
+<span class="t-dim">│</span><span class="t-red">┌─ STATIONS [Top] ─────────────┐</span><span class="t-red">┌─ NOW PLAYING ────────────────────────────────┐</span><span class="t-red">┌─ TUNER &amp; CONTROL ───────────────┐</span><span class="t-dim">│</span>
+<span class="t-dim">│</span><span class="t-red">│</span> <span class="t-sel">&gt;* BBC Radio 1                 </span><span class="t-red">│</span><span class="t-red">│</span> <span class="t-red">▁▂▃▄▅▆▇█▇▆▅▄▃▂▁▂▃▄▅▆▇█▇▆▅▄▃▂▁▂▃▄▅▆▇█▇▆▅▄▃▂▁</span> <span class="t-red">│</span><span class="t-red">│</span>  BLOOD FM :: STUDIO MODE        <span class="t-red">│</span><span class="t-dim">│</span>
+<span class="t-dim">│</span><span class="t-red">│</span>   SomaFM Groove Salad         <span class="t-red">│</span><span class="t-red">│</span> <span class="t-red">▂▃▄▅▆▇█▇▆▅▄▃▂▁▁▂▃▄▅▆▇█▇▆▅▄▃▂▁▂▃▄▅▆▇█▇▆▅▄▃▂▁▂</span> <span class="t-red">│</span><span class="t-red">│</span> [p] Prev  [Enter] Play  [n] Next<span class="t-red">│</span><span class="t-dim">│</span>
+<span class="t-dim">│</span><span class="t-red">│</span>   Nightride FM                <span class="t-red">│</span><span class="t-red">│</span> <span class="t-red">▃▄▅▆▇█▇▆▅▄▃▂▁▂▃▄▅▆▇█▇▆▅▄▃▂▁▂▃▄▅▆▇█▇▆▅▄▃▂▁▂▃▄</span> <span class="t-red">│</span><span class="t-red">│</span> [1]Fav [2]Rec [3]Top [4]Ctry    <span class="t-red">│</span><span class="t-dim">│</span>
+<span class="t-dim">│</span><span class="t-red">│</span>   KEXP 90.3                   <span class="t-red">│</span><span class="t-red">│</span>                                              <span class="t-red">│</span><span class="t-red">│</span> [5]Lang [6]Tag [7]Search [/]    <span class="t-red">│</span><span class="t-dim">│</span>
+<span class="t-dim">│</span><span class="t-red">│</span>   Radio Paradise              <span class="t-red">│</span><span class="t-red">│</span>  BBC Radio 1                                 <span class="t-red">│</span><span class="t-red">│</span> System Volume: ████████████░░ 75%<span class="t-red">│</span><span class="t-dim">│</span>
+<span class="t-dim">│</span><span class="t-red">├─ FAVORITES ───────────────────┤</span><span class="t-red">│</span>  ♪ Live broadcast                            <span class="t-red">│</span><span class="t-red">├─ STREAM INFO / LOG ─────────────┤</span><span class="t-dim">│</span>
+<span class="t-dim">│</span><span class="t-red">│</span> * BBC Radio 1                 <span class="t-red">│</span><span class="t-red">│</span>  VU L █████████░  R ████████░░               <span class="t-red">│</span><span class="t-red">│</span> [16:00:01] Connecting...        <span class="t-red">│</span><span class="t-dim">│</span>
+<span class="t-dim">│</span><span class="t-red">│</span> * SomaFM Groove Salad         <span class="t-red">│</span><span class="t-red">│</span>  BUF 86%  SYS 75%  SLEEP off                 <span class="t-red">│</span><span class="t-red">│</span> [16:00:02] Stream started       <span class="t-red">│</span><span class="t-dim">│</span>
+<span class="t-dim">│</span><span class="t-red">└───────────────────────────────┘</span><span class="t-red">└──────────────────────────────────────────────┘</span><span class="t-red">├─ PLAYLIST / HISTORY ────────────┤</span><span class="t-dim">│</span>
+<span class="t-dim">│</span>                                                                        <span class="t-red">│</span> [2026-05-13 16:00] BBC Radio 1  <span class="t-red">│</span><span class="t-dim">│</span>
+<span class="t-dim">└─</span> <span class="t-muted">[j/k] move [Enter] play [n/p] next/prev [Space] mute [+/-] vol [x] stop [q] quit [/] search [f] fav [?] help</span> <span class="t-dim">─┘</span></pre>
+        </div>
+      </div>
+      <p class="preview-note">The real app runs in your Linux terminal. Blood FM controls real playback via <code>mpv</code> and live station data from Radio Browser.</p>
+    </section>
+    <section class="features" id="features">
+      <div class="section-head">
+        <p class="eyebrow">WHAT IT DOES</p>
+        <h2>Everything a radio player should be. <span class="muted">Nothing it shouldn't.</span></h2>
+      </div>
+      <div class="feature-grid">
+        <article class="card">
+          <div class="card-icon">◉</div>
+          <h3>Real stations, live</h3>
+          <p>Powered by Radio Browser with mirror discovery. Browse Top, Countries, Languages, Tags, or search by name.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">▶</div>
+          <h3>Real audio</h3>
+          <p>Supervised <code>mpv</code> playback with JSON IPC. Play, stop, next/prev, reconnect, and volume control that actually works.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">▦</div>
+          <h3>Local-first</h3>
+          <p>Favorites, history, settings, and station cache stored in SQLite. Works offline with cached data and auto-refreshes when back online.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">⌨</div>
+          <h3>Keyboard-native</h3>
+          <p>Fast vim-style navigation, tabs, search, help overlay, mini mode, sleep timer, EQ presets, and details — all from the keyboard.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">◈</div>
+          <h3>Blood-red TUI</h3>
+          <p>A deliberate 3-column Aurora interface: stations, now playing + spectrum, tuner/log/history. No clutter. Pure signal.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">⚙</div>
+          <h3>Built in Blood</h3>
+          <p>Written in the Blood programming language (v0.0.28). A real systems app showing what Blood can build.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="install" id="install">
+      <div class="section-head">
+        <p class="eyebrow">GET STARTED</p>
+        <h2>Up and playing in seconds.</h2>
+      </div>
+      <div class="install-grid">
+        <div class="code-card">
+          <div class="code-head"><span class="dots"><span></span><span></span><span></span></span><span>shell</span></div>
+<pre><code><span class="c-dim"># Install runtime deps (Linux)</span>
+sudo apt install mpv pipewire-utils
+
+<span class="c-dim"># Build</span>
+blood build
+
+<span class="c-dim"># Run</span>
+./blood_fm
+
+<span class="c-dim"># Useful commands</span>
+./blood_fm --help
+./blood_fm --api-smoke
+./blood_fm --stop</code></pre>
+        </div>
+        <div class="install-notes">
+          <div class="note">
+            <h3>Requirements</h3>
+            <p>Linux, <code>mpv</code>, <code>pipewire-utils</code> (wpctl), <code>sqlite3</code>, and the Blood toolchain.</p>
+          </div>
+          <div class="note">
+            <h3>Offline friendly</h3>
+            <p>Blood FM caches stations and catalogs locally. When the network drops, cached data stays playable/browsable.</p>
+          </div>
+          <div class="note">
+            <h3>Single-player safe</h3>
+            <p>Launching again cleans up stale Blood FM mpv sessions to prevent double audio.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="controls" id="controls">
+      <div class="section-head">
+        <p class="eyebrow">KEYBOARD CONTROLS</p>
+        <h2>Made for flow.</h2>
+      </div>
+      <div class="keys-grid">
+        <div class="key-row"><kbd>j</kbd><kbd>k</kbd> / <kbd>↑</kbd><kbd>↓</kbd><span>Move selection</span></div>
+        <div class="key-row"><kbd>Enter</kbd><span>Play / open selected</span></div>
+        <div class="key-row"><kbd>n</kbd> <kbd>p</kbd><span>Next / previous station</span></div>
+        <div class="key-row"><kbd>Space</kbd><span>Toggle mute</span></div>
+        <div class="key-row"><kbd>+</kbd> <kbd>-</kbd><span>Volume up / down</span></div>
+        <div class="key-row"><kbd>/</kbd><span>Search stations</span></div>
+        <div class="key-row"><kbd>f</kbd><span>Favorite station</span></div>
+        <div class="key-row"><kbd>1</kbd>-<kbd>7</kbd><span>Tabs (Fav/Recent/Top/Countries/Langs/Tags/Search)</span></div>
+        <div class="key-row"><kbd>?</kbd><span>Help overlay</span></div>
+        <div class="key-row"><kbd>m</kbd><span>Mini mode</span></div>
+        <div class="key-row"><kbd>z</kbd><span>Sleep timer</span></div>
+        <div class="key-row"><kbd>x</kbd> <kbd>q</kbd><span>Stop / quit</span></div>
+      </div>
+    </section>
+
+    <section class="video" id="video">
+      <div class="section-head">
+        <p class="eyebrow">PROJECT FILM</p>
+        <h2>Made in code. <span class="muted">Like the player itself.</span></h2>
+      </div>
+      <div class="video-wrap">
+        <div class="terminal-window">
+          <div class="terminal-chrome">
+            <div class="dots"><span></span><span></span><span></span></div>
+            <div class="terminal-title">bloodfm-promo.mp4 — Blood FM / Aurora</div>
+            <div class="terminal-badge">PROMO</div>
+          </div>
+          <div class="video-body">
+            <video class="promo-video" controls playsinline preload="metadata" poster="">
+              <source src="./assets/bloodfm-promo.mp4" type="video/mp4" />
+              Your browser does not support the video tag.
+            </video>
+          </div>
+        </div>
+        <p class="preview-note">Promo clip for Blood FM. A Bloodshot film source for this project is included in <code>video/blood_fm.blood</code> (render with <a href="https://github.com/anomalyco/bloodshot" target="_blank" rel="noreferrer">Bloodshot</a>).</p>
+      </div>
+    </section>
+
+    <section class="cta">
+      <div class="cta-inner">
+        <div>
+          <p class="eyebrow">OPEN SOURCE</p>
+          <h2>Tune in from the terminal.</h2>
+          <p class="hero-lead">BLOOD FM is open source and built in public. Star the repo, run it, break it, improve it.</p>
+        </div>
+        <a class="btn btn-primary" href="https://github.com/turkananation/BloodFM" target="_blank" rel="noreferrer">GitHub →</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div>◉ BLOOD FM <span class="muted">— Aurora v0.1.0</span></div>
+    <div class="muted">Built in Blood. Runs in the terminal. <a href="https://github.com/turkananation/BloodFM" target="_blank" rel="noreferrer">github.com/turkananation/BloodFM</a></div>
+  </footer>
+</body>
+</html>
